@@ -6,6 +6,8 @@ import os
 import stat
 import tempfile
 import unittest
+import urllib.error
+import urllib.request
 from pathlib import Path
 from unittest.mock import patch
 
@@ -14,6 +16,7 @@ from workflow_core import ReActAction, openai_compatible
 
 SERVICES, DEFAULT = setup.load_services()
 GEMINI_URL = SERVICES[DEFAULT].base_url
+MODEL_OPEN = "urllib.request.OpenerDirector.open"
 
 
 class Answers:
@@ -166,6 +169,29 @@ class SetupTests(unittest.TestCase):
         self.assertNotIn("api_key", config)
         self.assertFalse(any("key" in prompt.lower() for prompt in answers.prompts))
 
+    def test_setup_and_inference_restrict_authenticated_redirects_to_the_origin(self):
+        origin = "https://model.example"
+        with patch(MODEL_OPEN, autospec=True) as opened:
+            opened.side_effect = [
+                io.BytesIO(b'{"data": []}'),
+                io.BytesIO(b'{"choices": [{"message": {"content": "ok"}}]}'),
+            ]
+            setup.list_models(origin, "test-key")
+            openai_compatible("m", "test-key", origin)(prompt({"inputs": {"message": "hi"}}))
+        self.assertEqual(opened.call_count, 2)
+        for call in opened.call_args_list:
+            opener, request = call.args
+            handler = next(
+                h for h in opener.handlers if isinstance(h, urllib.request.HTTPRedirectHandler)
+            )
+            allowed = handler.redirect_request(
+                request, None, 302, "Found", {}, origin + ":443/next"
+            )
+            self.assertEqual(allowed.get_header("Authorization"), "Bearer test-key")
+            for url in ("https://other.example/", origin + ":8443/", "http://model.example/"):
+                with self.subTest(url=url), self.assertRaises(urllib.error.HTTPError):
+                    handler.redirect_request(request, None, 302, "Found", {}, url)
+
     def test_saved_key_is_kept_and_environment_overrides(self):
         setup.save_config({"base_url": GEMINI_URL, "model": "m", "api_key": "old"}, self.path)
         config = self.run_setup(Answers("", ""), available=["gemini-4-hydrogen"])
@@ -212,7 +238,7 @@ class GeminiAdapterTests(unittest.TestCase):
         }
         body = {"choices": [{"message": {"content": None, "tool_calls": [call]}}]}
         with patch(
-            "urllib.request.urlopen", return_value=Response(json.dumps(body).encode())
+            MODEL_OPEN, return_value=Response(json.dumps(body).encode())
         ) as urlopen:
             decision = adapter(prompt(payload))
         sent = json.loads(urlopen.call_args.args[0].data)
@@ -233,7 +259,7 @@ class GeminiAdapterTests(unittest.TestCase):
         ]
         answer = {"choices": [{"message": {"content": "done"}}]}
         with patch(
-            "urllib.request.urlopen", return_value=Response(json.dumps(answer).encode())
+            MODEL_OPEN, return_value=Response(json.dumps(answer).encode())
         ) as urlopen:
             adapter(prompt(payload))
         assistant, result = json.loads(urlopen.call_args.args[0].data)["messages"][-2:]
@@ -260,7 +286,7 @@ class ResponsesAdapterTests(unittest.TestCase):
         }
         reply = {"output": [reasoning, call], "usage": {"total_tokens": 7}}
         with patch(
-            "urllib.request.urlopen", return_value=Response(json.dumps(reply).encode())
+            MODEL_OPEN, return_value=Response(json.dumps(reply).encode())
         ) as urlopen:
             decision = adapter(prompt(payload))
         request = urlopen.call_args.args[0]
@@ -284,7 +310,7 @@ class ResponsesAdapterTests(unittest.TestCase):
             "output": [{"type": "message", "content": [{"type": "output_text", "text": "Done."}]}]
         }
         with patch(
-            "urllib.request.urlopen", return_value=Response(json.dumps(answer).encode())
+            MODEL_OPEN, return_value=Response(json.dumps(answer).encode())
         ) as urlopen:
             final = adapter(prompt(payload))
         items = json.loads(urlopen.call_args.args[0].data)["input"]
@@ -297,7 +323,7 @@ class ResponsesAdapterTests(unittest.TestCase):
 
         payload["history_omitted_older_steps"] = 1  # reasoning no longer matches the input
         with patch(
-            "urllib.request.urlopen", return_value=Response(json.dumps(answer).encode())
+            MODEL_OPEN, return_value=Response(json.dumps(answer).encode())
         ) as urlopen:
             adapter(prompt(payload))
         items = json.loads(urlopen.call_args.args[0].data)["input"]
@@ -316,7 +342,7 @@ class ReasoningContentTests(unittest.TestCase):
             "tool_calls": [{"function": {"name": "fs_stat", "arguments": "{}"}}],
         }
         body = {"choices": [{"message": message}]}
-        with patch("urllib.request.urlopen", return_value=Response(json.dumps(body).encode())):
+        with patch(MODEL_OPEN, return_value=Response(json.dumps(body).encode())):
             decision = adapter(prompt(payload))
         self.assertEqual(decision.model_state, {"reasoning_content": "thinking..."})
         payload["history"] = [
@@ -328,7 +354,7 @@ class ReasoningContentTests(unittest.TestCase):
         ]
         done = {"choices": [{"message": {"content": "ok"}}]}
         with patch(
-            "urllib.request.urlopen", return_value=Response(json.dumps(done).encode())
+            MODEL_OPEN, return_value=Response(json.dumps(done).encode())
         ) as urlopen:
             adapter(prompt(payload))
         assistant = json.loads(urlopen.call_args.args[0].data)["messages"][-2]

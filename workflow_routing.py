@@ -23,11 +23,19 @@ SELECTOR_INSTRUCTIONS = (
 
 
 def traversal_count(task, edge_id: str) -> int:
-    """Number of times the edge was actually entered in this task (and merged sources)."""
-    return sum(
-        event["type"] == "edge.entered" and event["details"].get("edge_id") == edge_id
-        for event in task.events
-    )
+    """Count this task's traversals and those inherited through same-graph joins."""
+    owners = {task.id}
+    count = 0
+    # A merged journal places source events before the join that incorporated them.
+    # Walking backwards follows those sources without admitting nested graph tasks.
+    for event in reversed(task.events):
+        if event["task_id"] not in owners:
+            continue
+        if event["type"] == "join.released":
+            owners.update(event["details"].get("source_task_ids", ()))
+        elif event["type"] == "edge.entered" and event["details"].get("edge_id") == edge_id:
+            count += 1
+    return count
 
 
 def validate_choice(selected, candidates) -> None:

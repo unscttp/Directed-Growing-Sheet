@@ -1,8 +1,12 @@
 import json
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from pathlib import Path
+from threading import Event
+from unittest.mock import patch
 
+import workflow_memory_store as store
 from workflow_core import (
     MeteredDecision,
     NodeDefinition,
@@ -72,3 +76,45 @@ class MemorySystemTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unknown objective event"):
             write_checkpoint(ctx, lambda _: {"text": "note", "references": ["invented"]}, "review")
         self.assertEqual(self.task.active_memory["current"], [])
+
+    def test_concurrent_snapshot_writers_and_reader(self):
+        newer = Task.create(self.workflow, {"generation": 2})
+        pruning, release, second_started = Event(), Event(), Event()
+        prune = store._prune
+
+        def pause_first_prune(path, referenced):
+            if not pruning.is_set():
+                pruning.set()
+                if not release.wait(10):
+                    raise TimeoutError("Timed out waiting to release the first save")
+            prune(path, referenced)
+
+        def save_second(path):
+            second_started.set()
+            newer.save(path)
+
+        with tempfile.TemporaryDirectory() as directory, ThreadPoolExecutor(3) as workers:
+            path = Path(directory) / "task.json"
+            with patch.object(store, "_prune", side_effect=pause_first_prune):
+                first = workers.submit(self.task.save, path)
+                try:
+                    self.assertTrue(pruning.wait(5))
+                    second = workers.submit(save_second, path)
+                    self.assertTrue(second_started.wait(5))
+                    reader = workers.submit(Task.load, path)
+                    with self.assertRaises(TimeoutError):
+                        second.result(timeout=0.15)
+                finally:
+                    release.set()
+                first.result(timeout=10)
+                second.result(timeout=10)
+                observed = reader.result(timeout=10).to_dict()
+            self.assertIn(observed, [self.task.to_dict(), newer.to_dict()])
+            self.assertEqual(Task.load(path).to_dict(), newer.to_dict())
+
+            # Snapshots saved before the lock was introduced still load without writing.
+            marker = path.with_name("task.json.memory") / "lock.json"
+            self.assertEqual(json.loads(marker.read_bytes()), {})
+            marker.unlink()
+            self.assertEqual(Task.load(path).to_dict(), newer.to_dict())
+            self.assertFalse(marker.exists())

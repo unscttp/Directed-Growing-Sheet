@@ -20,6 +20,7 @@ import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from workflow_schema import validate_document
 from workflow_types import JsonDict
@@ -95,15 +96,34 @@ def save_config(config: JsonDict, path: Path | None = None) -> Path:
 # -- talking to the service --------------------------------------------------
 
 
-def _request(url: str, api_key: str | None, body: JsonDict | None = None, timeout: float = 30):
+def _origin(url: str):
+    parsed = urlsplit(url)
+    port = parsed.port
+    if port is None:
+        port = {"http": 80, "https": 443}.get(parsed.scheme)
+    return parsed.scheme, parsed.hostname, port
+
+
+class _ModelRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if req.has_header("Authorization") and _origin(req.full_url) != _origin(newurl):
+            raise urllib.error.HTTPError(
+                req.full_url, code, "Cross-origin model redirect refused", headers, fp
+            )
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def request_model_json(
+    url: str, api_key: str | None, body: JsonDict | None = None, timeout: float = 30
+):
+    """Issue a JSON request, keeping bearer credentials on the configured origin."""
     headers = {"Content-Type": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
-    data = json.dumps(body).encode("utf-8") if body is not None else None
-    request = urllib.request.Request(
-        url, data=data, headers=headers, method="POST" if body else "GET"
-    )
-    with urllib.request.urlopen(request, timeout=timeout) as response:
+    data = json.dumps(body, allow_nan=False).encode("utf-8") if body is not None else None
+    request = urllib.request.Request(url, data=data, headers=headers)
+    opener = urllib.request.build_opener(_ModelRedirectHandler())
+    with opener.open(request, timeout=timeout) as response:
         return json.loads(response.read().decode("utf-8"))
 
 
@@ -141,7 +161,7 @@ def _explain(exc: Exception, api_key: str | None) -> str:
 def list_models(base_url: str, api_key: str | None) -> list[str]:
     """Model IDs the key can use, as the service reports them (empty if it cannot)."""
     try:
-        data = _request(base_url.rstrip("/") + "/models", api_key)
+        data = request_model_json(base_url.rstrip("/") + "/models", api_key)
     except Exception:
         return []
     ids = [str(item.get("id", "")).removeprefix("models/") for item in data.get("data") or []]
@@ -153,11 +173,15 @@ def check_model(base_url: str, api_key: str | None, model: str, api: str = "chat
     try:
         if api == "responses":
             body = {"model": model, "input": CHECK_PROMPT, "store": False}
-            reply = _request(base_url.rstrip("/") + "/responses", api_key, body, timeout=60)
+            reply = request_model_json(
+                base_url.rstrip("/") + "/responses", api_key, body, timeout=60
+            )
             reply["output"]
         else:
             body = {"model": model, "messages": [{"role": "user", "content": CHECK_PROMPT}]}
-            reply = _request(base_url.rstrip("/") + "/chat/completions", api_key, body, timeout=60)
+            reply = request_model_json(
+                base_url.rstrip("/") + "/chat/completions", api_key, body, timeout=60
+            )
             reply["choices"][0]["message"]
     except Exception as exc:
         return _explain(exc, api_key)

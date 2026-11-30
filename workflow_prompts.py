@@ -109,12 +109,16 @@ def node_prompt_context(context: NodeContext, allowance: AllowanceSet | None) ->
     }
 
 
-def build_node_messages(
-    context: NodeContext, history: list[JsonDict] | None = None
-) -> list[JsonDict]:
-    settings = context.settings
-    payload = context.prompt_context
-    history = history or []
+def _shorten_step(step: JsonDict, max_chars: int) -> JsonDict:
+    trimmed = shorten(step, max_chars)
+    if "action" in step:
+        # An action ID must still identify the same tool when its call is replayed.
+        trimmed["action"]["name"] = step["action"]["name"]
+    return trimmed
+
+
+def step_history_view(context: NodeContext, history: list[JsonDict], settings: JsonDict) -> JsonDict:
+    """The exact history and optional step index visible in this request."""
     # Adapter state is opaque: it is neither shortened nor counted against the budget.
     states = [entry.get("model_state") for entry in history]
     visible = [{k: v for k, v in entry.items() if k != "model_state"} for entry in history]
@@ -128,13 +132,14 @@ def build_node_messages(
     lines, positions = archive(visible, full_steps, fold, summarize)
     failed = [i for i in positions if i < len(visible) - full_steps]
     recent = [i for i in positions if i >= len(visible) - full_steps]
-    kept_failed = [shorten(visible[i], settings["prompt_max_value_chars"]) for i in failed]
+    kept_failed = [_shorten_step(visible[i], settings["prompt_max_value_chars"]) for i in failed]
     used = sum(prompt_size(json.dumps(entry, ensure_ascii=False)) for entry in kept_failed)
     kept_recent, dropped = newest_within(
         [visible[i] for i in recent],
         max_items=len(recent),
         budget_chars=max(settings["prompt_budget_chars"] - used, 1),
         max_value_chars=settings["prompt_max_value_chars"],
+        shorten_item=_shorten_step,
     )
     # Recent steps that do not fit the budget are indexed like archived ones.
     lines.extend(step_line(i + 1, visible[i], summarize) for i in recent[:dropped])
@@ -145,10 +150,19 @@ def build_node_messages(
         if states[position] is not None:
             entry["model_state"] = copy.deepcopy(states[position])
         kept.append(entry)
-    payload["history"] = kept
-    payload["history_omitted_older_steps"] = len(visible) - len(kept)
+    view: JsonDict = {"history": kept, "history_omitted_older_steps": len(visible) - len(kept)}
     if lines:
-        payload["history_index"] = {"note": INDEX_NOTE, "steps": lines}
+        note = INDEX_NOTE
+        if getattr(context, "react_final_round", False):
+            note = "Earlier steps of this node."
+        view["history_index"] = {"note": note, "steps": lines}
+    return view
+
+
+def build_node_messages(
+    context: NodeContext, history: list[JsonDict] | None = None
+) -> list[JsonDict]:
+    payload = context._require_runtime().node_prompt_context(context, history=history or [])
     if getattr(context, "react_final_round", False):
         payload["available_tools"] = []
         payload["react_final_round"] = True

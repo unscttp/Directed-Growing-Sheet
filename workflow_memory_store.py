@@ -10,10 +10,12 @@ referenced by it are deleted, so repeated saves do not accumulate copies.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
 import re
+from contextlib import contextmanager
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -41,6 +43,42 @@ def atomic_write(path: Path, data: bytes) -> None:
 
 def _memory_dir(path: Path) -> Path:
     return path.with_name(path.name + ".memory")
+
+
+@contextmanager
+def _snapshot_lock(path: Path, *, write: bool):
+    # This inode stays in place while manifests and streams are replaced or pruned.
+    marker = _memory_dir(path) / "lock.json"
+    if write:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+    with marker.open("a+b" if write else "rb") as stream:
+        if os.name == "nt":
+            import msvcrt
+
+            stream.seek(0)
+            mode = msvcrt.LK_LOCK if write else msvcrt.LK_RLCK
+            while True:
+                try:
+                    msvcrt.locking(stream.fileno(), mode, 1)
+                    break
+                except OSError as exc:
+                    if exc.errno != errno.EDEADLK:  # the CRT's ten-second lock wait expired
+                        raise
+        else:
+            import fcntl
+
+            fcntl.flock(stream, fcntl.LOCK_EX if write else fcntl.LOCK_SH)
+        try:
+            if write and os.fstat(stream.fileno()).st_size == 0:
+                stream.write(b"{}\n")
+                stream.flush()
+            yield
+        finally:
+            if os.name == "nt":
+                stream.seek(0)
+                msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(stream, fcntl.LOCK_UN)
 
 
 def _memory_path(path: Path, section: str, digest: str) -> Path:
@@ -74,6 +112,11 @@ def _prune(path: Path, referenced: set[tuple[str, str]]) -> None:
 def save_snapshot(path, document, *, pool: bool = False) -> None:
     """Persist a task (or task pool) document. ``document`` is modified in place."""
     path = Path(path)
+    with _snapshot_lock(path, write=True):
+        _write_snapshot(path, document, pool)
+
+
+def _write_snapshot(path: Path, document, pool: bool) -> None:
     referenced: set[tuple[str, str]] = set()
     for task in _tasks(document, pool):
         streams = {"passive": task.pop("events"), **task.pop("active_memory")}
@@ -96,6 +139,20 @@ def save_snapshot(path, document, *, pool: bool = False) -> None:
 
 def load_snapshot(path, *, pool: bool = False):
     path = Path(path)
+    marker = _memory_dir(path) / "lock.json"
+    if not marker.exists():
+        # Inline snapshots and older JSONL snapshots can be loaded from read-only media.
+        try:
+            return _read_snapshot(path, pool)
+        except FileNotFoundError:
+            if not marker.exists():
+                raise
+            # The first concurrent save in the new format may have pruned an old stream.
+    with _snapshot_lock(path, write=False):
+        return _read_snapshot(path, pool)
+
+
+def _read_snapshot(path: Path, pool: bool):
     document = json.loads(path.read_bytes())
     for task in _tasks(document, pool):
         if "memory_streams" not in task:

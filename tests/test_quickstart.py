@@ -18,9 +18,12 @@ from workflow_core import (
     create_engine,
     default_allowances,
     openai_compatible,
+    openai_responses,
     use_default_allowance,
 )
-from workflow_quickstart import Assistant, main
+from workflow_quickstart import Assistant, load_assistant_preset, main
+
+MODEL_OPEN = "urllib.request.OpenerDirector.open"
 
 
 class Scripted:
@@ -81,8 +84,6 @@ class AssistantTests(unittest.TestCase):
         self.assertTrue(model.payloads[-1]["react_final_round"])
 
     def test_the_assistant_comes_from_its_preset(self):
-        from workflow_quickstart import load_assistant_preset
-
         preset = load_assistant_preset()
         self.assertEqual((preset["allowance"], preset["model_retry_attempts"]), ("safe-default", 2))
         custom = dict(preset, model_retry_attempts=0, allowance="workspace-editor")
@@ -126,6 +127,22 @@ class AssistantTests(unittest.TestCase):
             self.assertEqual(main(["--workspace", str(self.workspace)]), 2)  # no model chosen
         self.assertIn("--setup", out.getvalue())
 
+    def test_chat_uses_workspace_from_json_when_no_override_is_given(self):
+        preset = self.workspace.parent / "assistant.json"
+        preset.write_text(
+            json.dumps({**load_assistant_preset(), "workspace": str(self.workspace)})
+        )
+        model = {"base_url": "http://localhost", "model": "m"}
+        with (
+            patch.dict("os.environ", {}, clear=True),
+            patch("workflow_quickstart.ASSISTANT_PRESET", preset),
+            patch("workflow_model_setup.load_config", return_value=model),
+            patch("builtins.input", return_value=""),
+            patch("sys.stdout", new_callable=io.StringIO) as out,
+        ):
+            self.assertEqual(main([]), 0)
+        self.assertIn(f"Workspace: {self.workspace.resolve()}", out.getvalue())
+
 
 class Response(io.BytesIO):
     def __enter__(self):
@@ -165,11 +182,38 @@ PAYLOAD = {
 
 
 class AdapterTests(unittest.TestCase):
+    def test_both_apis_receive_the_node_context_as_json(self):
+        context = {
+            "inputs": {"message": "继续", "case": 7},
+            "allowance": {"reference": "reviewer", "definition": {"max_tool_risk": "low"}},
+            "pre_run": [{"name": "prepare", "config": {}}],
+            "post_run": [{"name": "finish", "config": {}}],
+            "pre_run_data": {"ready": True},
+            "joined_from": [{"edge_id": "review"}],
+            "task_memory": {"events": [{"id": "e1"}], "active_memory": [{"references": ["e1"]}]},
+        }
+        payload = {**PAYLOAD, **context}
+        for adapter, field, position, response in (
+            (openai_compatible("m"), "messages", 1, reply({"content": "ok"})),
+            (openai_responses("m"), "input", 0, Response(b'{"output": []}')),
+        ):
+            with self.subTest(field=field), patch(MODEL_OPEN, return_value=response) as opened:
+                adapter(prompt(payload))
+                body = json.loads(opened.call_args.args[0].data)
+                sent = json.loads(body[field][position]["content"])
+                for key, value in context.items():
+                    self.assertEqual(sent[key], value)
+                self.assertNotIn("history", sent)  # replayed as separate provider messages
+                self.assertEqual(
+                    sent["available_tools"],
+                    [{"name": "fs.read_text", "function_name": "fs_read_text"}],
+                )
+
     def test_request_and_tool_call(self):
         adapter = openai_compatible("m", "sk-secret", "https://example.com/v1/")
         call = {"function": {"name": "fs_read_text", "arguments": '{"path": "notes.txt"}'}}
         with patch(
-            "urllib.request.urlopen",
+            MODEL_OPEN,
             return_value=reply({"content": None, "tool_calls": [call]}, 12),
         ) as urlopen:
             decision = adapter(prompt(PAYLOAD))
@@ -189,7 +233,7 @@ class AdapterTests(unittest.TestCase):
     def test_answer_and_final_round(self):
         adapter = openai_compatible("m")
         payload = {**PAYLOAD, "available_tools": [], "react_final_round": True}
-        with patch("urllib.request.urlopen", return_value=reply({"content": " Done. "})) as urlopen:
+        with patch(MODEL_OPEN, return_value=reply({"content": " Done. "})) as urlopen:
             decision = adapter(prompt(payload))
         body = json.loads(urlopen.call_args.args[0].data)
         self.assertNotIn("tools", body)
@@ -200,20 +244,20 @@ class AdapterTests(unittest.TestCase):
         adapter = openai_compatible("m", "sk-secret")
         busy = urllib.error.HTTPError("u", 429, "busy", {}, io.BytesIO(b"slow down sk-secret"))
         with (
-            patch("urllib.request.urlopen", side_effect=busy),
+            patch(MODEL_OPEN, side_effect=busy),
             self.assertRaises(TransientModelError) as caught,
         ):
             adapter(prompt(PAYLOAD))
         self.assertNotIn("sk-secret", str(caught.exception))
         bad = urllib.error.HTTPError("u", 400, "bad", {}, io.BytesIO(b"bad request"))
         with (
-            patch("urllib.request.urlopen", side_effect=bad),
+            patch(MODEL_OPEN, side_effect=bad),
             self.assertRaises(RuntimeError) as caught,
         ):
             adapter(prompt(PAYLOAD))
         self.assertNotIsInstance(caught.exception, TransientModelError)
         with (
-            patch("urllib.request.urlopen", side_effect=urllib.error.URLError("down")),
+            patch(MODEL_OPEN, side_effect=urllib.error.URLError("down")),
             self.assertRaises(TransientModelError),
         ):
             adapter(prompt(PAYLOAD))
@@ -226,7 +270,7 @@ class AdapterTests(unittest.TestCase):
                 reply({"content": None, "tool_calls": [call]}),
                 reply({"content": "Five days."}),
             ]
-            with patch("urllib.request.urlopen", side_effect=replies) as urlopen:
+            with patch(MODEL_OPEN, side_effect=replies) as urlopen:
                 result = Assistant(openai_compatible("m", "k"), folder).ask("Refund time?")
             second = json.loads(urlopen.call_args.args[0].data)
         self.assertEqual((result.status, result.answer), ("completed", "Five days."))

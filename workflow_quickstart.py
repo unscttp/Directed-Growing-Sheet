@@ -41,7 +41,6 @@ import copy
 import json
 import re
 import urllib.error
-import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -52,6 +51,7 @@ from workflow_definitions import WorkflowDefinition
 from workflow_engine import WorkflowEngine
 from workflow_executions import Task
 from workflow_model_retry import TransientModelError
+from workflow_model_setup import request_model_json
 from workflow_nodes import NodeResult
 from workflow_private_tools import BuiltinPrivateToolModule
 from workflow_prompts import MeteredDecision
@@ -225,27 +225,97 @@ def _function_name(tool_name: str) -> str:
     return re.sub(r"[^a-zA-Z0-9_-]", "_", tool_name)[:64]
 
 
+def _recorded_name(name: str, state: JsonDict) -> str:
+    alias = state.get("function_name")
+    if isinstance(alias, str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", alias):
+        return alias
+    return _function_name(name)  # also the wire name used by older snapshots
+
+
+class _ToolNames:
+    """Per-request mapping between workflow tool IDs and provider function names."""
+
+    def __init__(self, payload: JsonDict):
+        offered = [tool["name"] for tool in payload.get("available_tools") or []]
+        preferred = {name: _function_name(name) for name in offered}
+        if len(preferred) != len(offered):
+            raise ValueError("Duplicate tool name in available_tools.")
+
+        owners: dict[str, str | None] = {}
+        for step in payload.get("history") or []:
+            if "action" not in step:
+                continue
+            name = step["action"]["name"].removeprefix("tool:")
+            alias = _recorded_name(name, step.get("model_state") or {})
+            preferred[name] = alias
+            if owners.setdefault(alias, name) != name:
+                owners[alias] = None  # an ambiguous legacy alias cannot be offered again
+
+        # Reserve existing spellings before making suffixes. Exact names take
+        # precedence over newly normalized names, independently of discovery order.
+        reserved = set(preferred.values()) | set(owners)
+        self.by_tool: dict[str, str] = {}
+        next_suffix: dict[str, int] = {}
+        for name in sorted(preferred, key=lambda n: (n != preferred[n], n)):
+            base = alias = preferred[name]
+            if alias in owners and owners[alias] != name:
+                serial = next_suffix.get(base, 2)
+                while alias in reserved:
+                    suffix = f"_{serial}"
+                    serial += 1
+                    alias = base[: 64 - len(suffix)] + suffix
+                next_suffix[base] = serial
+                reserved.add(alias)
+            owners[alias] = name
+            self.by_tool[name] = alias
+        self.offered = {self.by_tool[name]: name for name in offered}
+
+    def history_name(self, step: JsonDict) -> str:
+        name = step["action"]["name"].removeprefix("tool:")
+        state = step.get("model_state")
+        # Provider signatures and reasoning belong to the original call spelling.
+        return _recorded_name(name, state) if state else self.by_tool[name]
+
+    def action(self, call: JsonDict, state: JsonDict) -> ReActAction:
+        alias = call.get("name")
+        if not isinstance(alias, str) or alias not in self.offered:
+            raise ValueError(f"Model returned a function name not offered here: {alias!r}.")
+        name = self.offered[alias]
+        if alias != _function_name(name):
+            state["function_name"] = alias
+        return ReActAction("tool:" + name, _arguments(call.get("arguments")), state or None)
+
+
 def _system_text(messages: list[JsonDict], payload: JsonDict) -> str:
     instruction = ((payload.get("node") or {}).get("config") or {}).get("instruction") or ""
     return messages[0]["content"] + ("\n\n" + instruction if instruction else "")
 
 
-def _request_text(payload: JsonDict) -> str:
-    inputs = payload.get("inputs") or {}
-    request = inputs.get("message")
-    text = request if isinstance(request, str) else json.dumps(inputs, ensure_ascii=False)
-    index = payload.get("history_index")
-    if index:  # archived steps: one line each (see workflow_history)
-        text += "\n\n" + index["note"] + "\n" + "\n".join(index["steps"])
-    return text
+def _request_text(payload: JsonDict, names: _ToolNames) -> str:
+    # History is replayed as native API messages, including any opaque provider state.
+    context = {key: value for key, value in payload.items() if key != "history"}
+    if "available_tools" in context:
+        # The API receives descriptions and schemas in its native tool declarations.
+        context["available_tools"] = []
+        for tool in payload["available_tools"]:
+            metadata = {k: v for k, v in tool.items() if k not in {"description", "input_schema"}}
+            metadata["function_name"] = names.by_tool[tool["name"]]
+            context["available_tools"].append(metadata)
+    return json.dumps(context, ensure_ascii=False, allow_nan=False)
 
 
 def _chat_messages(
-    messages: list[JsonDict], payload: JsonDict, gemini: bool = False
+    messages: list[JsonDict],
+    payload: JsonDict,
+    gemini: bool = False,
+    *,
+    names: _ToolNames | None = None,
 ) -> list[JsonDict]:
+    if names is None:
+        names = _ToolNames(payload)
     chat = [
         {"role": "system", "content": _system_text(messages, payload)},
-        {"role": "user", "content": _request_text(payload)},
+        {"role": "user", "content": _request_text(payload, names)},
     ]
     for number, entry in enumerate(payload.get("history") or []):
         observation = json.dumps(entry.get("observation"), ensure_ascii=False)
@@ -253,12 +323,12 @@ def _chat_messages(
             chat.append({"role": "user", "content": f"Your result was not accepted: {observation}"})
             continue
         call_id = f"call_{entry.get('step', number)}"
-        name = entry["action"]["name"].removeprefix("tool:")
+        name = names.history_name(entry)
         arguments = json.dumps(entry["action"].get("arguments") or {}, ensure_ascii=False)
         tool_call = {
             "id": call_id,
             "type": "function",
-            "function": {"name": _function_name(name), "arguments": arguments},
+            "function": {"name": name, "arguments": arguments},
         }
         signature = (entry.get("model_state") or {}).get("thought_signature")
         if signature:  # Gemini refuses a tool-call history without its signatures
@@ -270,7 +340,7 @@ def _chat_messages(
         chat.append(assistant)
         result = {"role": "tool", "tool_call_id": call_id, "content": observation}
         if gemini:
-            result["name"] = _function_name(name)
+            result["name"] = name
         chat.append(result)
     if payload.get("react_final_round"):
         chat.append({"role": "user", "content": FINAL_ROUND_NOTE})
@@ -281,9 +351,9 @@ def is_gemini(base_url: str) -> bool:
     return "generativelanguage.googleapis.com" in base_url
 
 
-def _function(tool: JsonDict, gemini: bool) -> JsonDict:
+def _function(tool: JsonDict, name: str, gemini: bool) -> JsonDict:
     function = {
-        "name": _function_name(tool["name"]),
+        "name": name,
         "description": tool.get("description") or tool["name"],
     }
     schema = tool.get("input_schema") or {"type": "object"}
@@ -298,15 +368,8 @@ def _function(tool: JsonDict, gemini: bool) -> JsonDict:
 
 def _post(url: str, body: JsonDict, api_key: str | None, timeout: float) -> JsonDict:
     """POST JSON; transient failures raise ``TransientModelError``. Keys never appear."""
-    headers = {"Content-Type": "application/json"}
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
-    request = urllib.request.Request(
-        url, data=json.dumps(body).encode("utf-8"), headers=headers, method="POST"
-    )
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            return json.loads(response.read().decode("utf-8"))
+        return request_model_json(url, api_key, body, timeout)
     except urllib.error.HTTPError as exc:
         text = exc.read().decode("utf-8", "replace")[:300]
         if api_key:
@@ -362,10 +425,16 @@ def openai_compatible(
         payload = json.loads(messages[-1]["content"])
         if payload.get("request_type"):
             raise ValueError(f"Unsupported request type {payload['request_type']!r}.")
-        names = {_function_name(t["name"]): t["name"] for t in payload.get("available_tools", [])}
-        body: JsonDict = {"model": model, "messages": _chat_messages(messages, payload, gemini)}
-        if names:
-            body["tools"] = [_function(tool, gemini) for tool in payload["available_tools"]]
+        names = _ToolNames(payload)
+        body: JsonDict = {
+            "model": model,
+            "messages": _chat_messages(messages, payload, gemini, names=names),
+        }
+        if names.offered:
+            body["tools"] = [
+                _function(tool, names.by_tool[tool["name"]], gemini)
+                for tool in payload["available_tools"]
+            ]
         if temperature is not None:
             body["temperature"] = temperature
         reply = _post(endpoint, body, api_key, timeout)
@@ -382,19 +451,15 @@ def openai_compatible(
             state["thought_signature"] = google["thought_signature"]
         if message.get("reasoning_content"):
             state["reasoning_content"] = message["reasoning_content"]
-        decision = ReActAction(
-            f"tool:{names.get(function['name'], function['name'])}",
-            _arguments(function.get("arguments")),
-            model_state=state or None,
-        )
+        decision = names.action(function, state)
         return _metered(decision, reply)
 
     return adapter
 
 
-def _response_items(payload: JsonDict) -> list[JsonDict]:
+def _response_items(payload: JsonDict, names: _ToolNames) -> list[JsonDict]:
     """Responses API input: the request, then each step's call and result."""
-    items: list[JsonDict] = [{"role": "user", "content": _request_text(payload)}]
+    items: list[JsonDict] = [{"role": "user", "content": _request_text(payload, names)}]
     # Reasoning items are bound to the exact earlier input: replay them only while
     # no steps were left out of the prompt and the tools are unchanged.
     replay = not payload.get("history_omitted_older_steps") and not payload.get("react_final_round")
@@ -414,7 +479,7 @@ def _response_items(payload: JsonDict) -> list[JsonDict]:
                 {
                     "type": "function_call",
                     "call_id": call_id,
-                    "name": _function_name(entry["action"]["name"].removeprefix("tool:")),
+                    "name": names.history_name(entry),
                     "arguments": json.dumps(
                         entry["action"].get("arguments") or {}, ensure_ascii=False
                     ),
@@ -448,11 +513,11 @@ def openai_responses(
         if payload.get("request_type"):
             raise ValueError(f"Unsupported request type {payload['request_type']!r}.")
         tools = payload.get("available_tools") or []
-        names = {_function_name(t["name"]): t["name"] for t in tools}
+        names = _ToolNames(payload)
         body: JsonDict = {
             "model": model,
             "instructions": _system_text(messages, payload),
-            "input": _response_items(payload),
+            "input": _response_items(payload, names),
             "store": False,
             "include": ["reasoning.encrypted_content"],
         }
@@ -460,7 +525,7 @@ def openai_responses(
             body["tools"] = [
                 {
                     "type": "function",
-                    "name": _function_name(tool["name"]),
+                    "name": names.by_tool[tool["name"]],
                     "description": tool.get("description") or tool["name"],
                     "parameters": tool.get("input_schema") or {"type": "object"},
                     "strict": False,
@@ -475,11 +540,7 @@ def openai_responses(
             if kind in ("reasoning", "function_call"):
                 kept.append(item)
             if kind == "function_call":
-                decision = ReActAction(
-                    f"tool:{names.get(item['name'], item['name'])}",
-                    _arguments(item.get("arguments")),
-                    model_state={"call_id": item.get("call_id"), "items": kept},
-                )
+                decision = names.action(item, {"call_id": item.get("call_id"), "items": kept})
                 return _metered(decision, reply)
             if kind == "message":
                 text += [
@@ -553,7 +614,7 @@ def main(argv: list[str] | None = None) -> int:
         allow_writes=args.allow_writes,
     )
     print(f"Model: {config['model']}  (change it with python quickstart.py --setup)")
-    print(f"Workspace: {Path(args.workspace).resolve()}")
+    print(f"Workspace: {assistant.workspace.resolve()}")
     print("Type a request, or an empty line to quit.")
     while True:
         try:

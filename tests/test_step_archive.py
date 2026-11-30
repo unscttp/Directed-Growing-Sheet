@@ -2,6 +2,7 @@
 
 import json
 import unittest
+from unittest.mock import patch
 
 from workflow_core import (
     AllowanceRegistry,
@@ -128,6 +129,34 @@ class StepArchiveTests(unittest.TestCase):
         self.assertIn("#1 work - did item 1", chat[1]["content"])
         call_ids = [m["tool_call_id"] for m in chat if m["role"] == "tool"]
         self.assertEqual(call_ids, ["call_3", "call_9", "call_10", "call_11", "call_12", "call_13"])
+
+    def test_history_read_is_offered_when_the_character_budget_creates_the_index(self):
+        self.engine.setting_overrides["prompt_budget_chars"] = 220
+        steps = [
+            ReActAction("tool:work", {"item": 1}),
+            ReActAction("tool:work", {"item": 2}),
+            ReActAction("tool:history.read", {"steps": "1"}),
+            NodeResult(values={"answer": "done"}),
+        ]
+        result = self.run_node(steps, react={"max_steps": 3, "on_step_limit": "answer"})
+        self.assertEqual(result.status, "completed", result.error)
+        indexed, final = self.payloads[-2:]
+        self.assertEqual(indexed["history_index"]["steps"], ["#1 work - did item 1"])
+        self.assertEqual([t["name"] for t in indexed["available_tools"]].count("history.read"), 1)
+        recalled = final["history"][-1]["observation"]["steps"]
+        self.assertEqual(recalled[0]["observation"]["done"], 1)
+        self.assertEqual(final["available_tools"], [])
+        self.assertNotIn("history_read", final["history_index"]["note"])
+
+    def test_read_bounds_are_checked_before_expanding_a_range(self):
+        with patch("workflow_history.range", create=True, side_effect=AssertionError("expanded")):
+            with self.assertRaisesRegex(ValueError, "at most 10"):
+                parse_steps("1-11", 20)
+            with self.assertRaisesRegex(ValueError, "no step 4"):
+                parse_steps("3-5", 3)
+        self.assertEqual(parse_steps("3-8,1-5,8-10", 10), list(range(1, 11)))
+        with self.assertRaisesRegex(ValueError, "at most 10"):
+            parse_steps("1-6,6-11", 11)
 
     def test_rejected_results_count_as_failures(self):
         history = [

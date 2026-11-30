@@ -7,6 +7,7 @@ from pathlib import Path
 from workflow_core import (
     AllowanceSet,
     DirectedGraph,
+    EdgeDefinition,
     LocalToolModule,
     NodeDefinition,
     NodeResult,
@@ -19,6 +20,7 @@ from workflow_core import (
     pending_human_checks,
     register_skill,
     resolve_human_check,
+    traversal_count,
 )
 
 
@@ -102,6 +104,27 @@ class GeneratedGraphTests(unittest.TestCase):
         self.assertIn("graph.completed", [e["type"] for e in self.task.events])
         child_events = [e for e in self.task.events if e["task_id"] == record["task"]["id"]]
         self.assertTrue(child_events)
+
+    def test_child_and_parent_have_separate_budgets_for_the_same_edge_id(self):
+        self.workflow.nodes.append(NodeDefinition("done", "done"))
+        self.workflow.edges.append(EdgeDefinition("parent", "done", id="shared", max_traversals=1))
+        self.args["nodes"].append({"id": "b", "type": "worker", "outputs": {"value": "/answer"}})
+        self.args["edges"] = [{"from": "a", "to": "b", "id": "shared", "max_traversals": 1}]
+        self.assertEqual(self.run_parent().status, "waiting")
+        self.approve()
+        self.assertEqual(self.run_parent().status, "completed")
+        active = [(e.node_id, e.status) for e in self.task.active_executions()]
+        self.assertEqual(active, [("done", "ready")])
+
+        path = self.root / "task.json"
+        self.task.save(path)
+        parent = Task.load(path)
+        (record,) = parent.executions[0].memory_state["graphs"].values()
+        child = Task.from_dict(record["task"])
+        entered = [e for e in parent.events if e["type"] == "edge.entered"]
+        self.assertEqual({e["task_id"] for e in entered}, {parent.id, child.id})
+        self.assertEqual(traversal_count(parent, "shared"), 1)
+        self.assertEqual(traversal_count(child, "shared"), 1)
 
     def test_run_observers_see_child_graph_executions(self):
         seen = []

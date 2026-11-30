@@ -43,6 +43,7 @@ from workflow_prompts import (
     LLMDecision,
     LLMReasoner,
     node_prompt_context,
+    step_history_view,
     tool_prompt_descriptions,
 )
 from workflow_react import ObserveHandler, ReActHandler, ReasonHandler
@@ -441,7 +442,9 @@ class WorkflowEngine:
             ]
         return catalog, callable(discover) or bool(catalog)
 
-    def node_prompt_context(self, context: NodeContext) -> JsonDict:
+    def node_prompt_context(
+        self, context: NodeContext, *, history: list[JsonDict] | None = None
+    ) -> JsonDict:
         """Everything a model needs to decide the next step of this node."""
         settings = self.settings()
         allowance = self.allowances.resolve(context.node.allowance)
@@ -460,12 +463,15 @@ class WorkflowEngine:
         prompt["available_tools"] = tool_prompt_descriptions(
             catalog, allowance, argument_check_required=self.allowance_check is not None
         )
-        # Offered once some of the node's steps are archived (see workflow_history).
-        full_steps = context.node.react.get("full_steps", settings["react_full_steps"])
-        if len(context.execution.local.get("react") or []) > full_steps:
+        steps = context.execution.local.get("react", []) if history is None else history
+        view = step_history_view(context, steps, settings)
+        if history is not None:
+            prompt.update(view)
+        if "history_index" in view and not getattr(context, "react_final_round", False):
             prompt["available_tools"].extend(
                 tool_prompt_descriptions([self.history_tools.get_tool(HISTORY_TOOL)], None)
             )
+            prompt["tool_catalog_available"] = True
         return prompt
 
     # ------------------------------------------------------------------

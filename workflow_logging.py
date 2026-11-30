@@ -112,7 +112,9 @@ def prompt_size(text: str) -> int:
     return len(text) + 3 * len(CJK.findall(text))
 
 
-def newest_within(items: list, *, max_items: int, budget_chars: int, max_value_chars: int):
+def newest_within(
+    items: list, *, max_items: int, budget_chars: int, max_value_chars: int, shorten_item=shorten
+):
     """Shortened copies of the newest items that fit both limits, in original order.
 
     Returns ``(kept, omitted)`` where ``omitted`` counts the older items left out.
@@ -120,7 +122,7 @@ def newest_within(items: list, *, max_items: int, budget_chars: int, max_value_c
     kept: list = []
     used = 0
     for item in reversed(items[-max_items:] if max_items else []):
-        short = shorten(item, max_value_chars)
+        short = shorten_item(item, max_value_chars)
         size = prompt_size(json.dumps(short, ensure_ascii=False))
         if kept and used + size > budget_chars:
             break

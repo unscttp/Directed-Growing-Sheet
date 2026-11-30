@@ -37,7 +37,8 @@ MAX_READ_STEPS = 10
 STEPS = re.compile(r"^\s*\d+(\s*-\s*\d+)?(\s*,\s*\d+(\s*-\s*\d+)?)*\s*$")
 INDEX_NOTE = (
     "Earlier steps of this node, archived to save space. Their full records are "
-    'kept: read any of them with history_read (step numbers such as "7", "3,9" '
+    'kept: read any of them with the tool listed as "history.read" in available_tools '
+    '(step numbers such as "7", "3,9" '
     'or "11-20"). Failed steps are not archived; they appear in full below.'
 )
 
@@ -151,20 +152,21 @@ def parse_steps(spec: str, available: int) -> list[int]:
     """Step numbers from "7", "3,9" or "11-20", within the node's history."""
     if not isinstance(spec, str) or not STEPS.match(spec):
         raise ValueError('steps looks like "7", "3,9" or "11-20".')
-    numbers: list[int] = []
+    numbers: set[int] = set()
     for part in spec.split(","):
         first, _, last = part.strip().partition("-")
         start, end = int(first), int(last or first)
         if start < 1 or end < start:
             raise ValueError(f"Invalid step range {part.strip()!r}.")
-        numbers.extend(range(start, end + 1))
-    numbers = sorted(set(numbers))
-    if len(numbers) > MAX_READ_STEPS:
-        raise ValueError(f"Read at most {MAX_READ_STEPS} steps per call.")
-    missing = [n for n in numbers if n > available]
-    if missing:
-        raise ValueError(f"This node has {available} earlier steps; no step {missing[0]}.")
-    return numbers
+        if end - start + 1 > MAX_READ_STEPS:
+            raise ValueError(f"Read at most {MAX_READ_STEPS} steps per call.")
+        if end > available:
+            missing = max(start, available + 1)
+            raise ValueError(f"This node has {available} earlier steps; no step {missing}.")
+        numbers.update(range(start, end + 1))
+        if len(numbers) > MAX_READ_STEPS:
+            raise ValueError(f"Read at most {MAX_READ_STEPS} steps per call.")
+    return sorted(numbers)
 
 
 class HistoryTools:

@@ -33,12 +33,12 @@ class RetryTests(unittest.TestCase):
             raise self.failures.pop(0)
         return NodeResult(values={"answer": "ok"})
 
-    def run_node(self, overrides=None):
+    def run_node(self, overrides=None, **node_settings):
         engine = WorkflowEngine()
         engine.setting_overrides = overrides or {}
         engine.register_llm("agent", self.model, memory_writer=False)
         node = NodeDefinition.from_dict(
-            {"id": "a", "type": "agent", "outputs": {"answer": "/answer"}}
+            {"id": "a", "type": "agent", "outputs": {"answer": "/answer"}, **node_settings}
         )
         workflow = WorkflowDefinition("w", "W", [node], [], ["a"])
         self.task = Task.create(workflow)
@@ -79,6 +79,25 @@ class RetryTests(unittest.TestCase):
         )
         self.assertEqual(result.status, "failed")
         self.assertEqual((self.calls, self.delays), (4, [10, 15, 15]))
+
+    def test_backoff_that_reaches_the_deadline_stops_before_calling_again(self):
+        for human, expected in ((False, "failed"), (True, "waiting")):
+            self.calls = 0
+            self.failures = [TransientModelError("busy")]
+            with (
+                self.subTest(human=human),
+                patch("workflow_timeouts.time.time", return_value=100) as clock,
+                patch("workflow_model_retry._sleep") as sleep,
+            ):
+                sleep.side_effect = lambda delay: setattr(clock, "return_value", 100 + delay)
+                result = self.run_node(
+                    {"model_retry_attempts": 2, "model_retry_delay_seconds": 10},
+                    timeout_seconds=3,
+                    timeout_human_check=human,
+                )
+                sleep.assert_called_once_with(3)
+                self.assertEqual((result.status, self.calls), (expected, 1))
+                self.assertIn("node.timed_out", [event["type"] for event in self.task.events])
 
     def test_other_errors_are_not_retried(self):
         self.failures = [ValueError("bad request")]

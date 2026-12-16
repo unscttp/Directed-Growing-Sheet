@@ -85,6 +85,25 @@ class ResponseTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.fetch(b"x", [("Content-Encoding", "br")])
 
+    def test_compression_trailers_and_read_limits(self):
+        for encoding, compress in (("gzip", gzip.compress), ("deflate", zlib.compress)):
+            headers = [("Content-Encoding", encoding)]
+            encoded = compress(b"short")
+            with self.subTest(encoding=encoding):
+                with self.assertRaisesRegex(ValueError, "Incomplete compressed"):
+                    self.fetch(encoded[:-1], headers)
+                limited = self.fetch(encoded, headers, max_bytes=len(encoded) - 2)
+                self.assertTrue(limited["truncated"])
+                self.assertTrue(self.events[-1]["truncated"])
+                self.assertEqual(self.fetch(b"", headers, method="HEAD")["body"], "")
+                self.assertEqual(self.fetch(b"", headers, status=304)["body"], "")
+
+        headers = [("Content-Encoding", "gzip")]
+        pair = gzip.compress(b"one") + gzip.compress(b"two")
+        self.assertEqual(self.fetch(pair, headers)["body"], "onetwo")
+        with self.assertRaisesRegex(ValueError, "Incomplete compressed"):
+            self.fetch(pair[:-1], headers)
+
     def test_large_bodies_are_truncated_not_refused(self):
         result = self.fetch(b"x" * 5000, [("Content-Type", "text/plain")], max_bytes=1000)
         self.assertEqual((len(result["body"]), result["truncated"]), (1000, True))

@@ -57,6 +57,11 @@ def call_model(
                 settings["model_retry_delay_seconds"] * 2**attempt,
                 settings["model_retry_max_delay_seconds"],
             )
+            if before_retry is not None:
+                before_retry()
+                if execution is not None and "deadline" in execution.timing:
+                    remaining = execution.timing["deadline"] - time.time()
+                    delay = min(delay, max(0, remaining))
             record_event(
                 task,
                 f"{kind}.retry",
@@ -69,7 +74,8 @@ def call_model(
                 },
                 execution,
             )
-            if before_retry is not None:
-                before_retry()  # for example, stop if the node's time is up
             _sleep(delay)
+            if before_retry is not None:
+                # Backoff itself can exhaust a node's remaining time.
+                before_retry()
     raise AssertionError("unreachable")

@@ -167,9 +167,24 @@ def _decompress(data: bytes, encoding: str, max_bytes: int) -> bytes:
     if encoding in ("gzip", "x-gzip", "deflate"):
         wbits = 16 + zlib.MAX_WBITS if "gzip" in encoding else zlib.MAX_WBITS
         try:
-            decoder = zlib.decompressobj(wbits)
-            # Bounded output: a small compressed body cannot expand past the limit.
-            return decoder.decompress(data, max_bytes + 1)
+            # The read limit can cut the wire data before the compression trailer.
+            limited = len(data) > max_bytes
+            output = bytearray()
+            while True:
+                decoder = zlib.decompressobj(wbits)
+                output.extend(decoder.decompress(data, max_bytes + 1 - len(output)))
+                if len(output) > max_bytes:
+                    return bytes(output)
+                if not decoder.eof:
+                    if limited:
+                        return bytes(output)  # request() flags the wire limit as truncation
+                    raise ValueError("Incomplete compressed HTTP response body.")
+                data = decoder.unused_data
+                if not data:
+                    return bytes(output)
+                if encoding == "deflate":
+                    raise ValueError("Unexpected data after deflate HTTP response body.")
+                # A gzip representation can contain several consecutive members.
         except zlib.error:
             raise ValueError("HTTP response body could not be decompressed.") from None
     raise ValueError(f"Unsupported HTTP content encoding {encoding!r}.")
@@ -303,8 +318,10 @@ class HTTPPolicy:
             data = response.read(max_bytes + 1)
             response_headers = response.getheaders()
             header = {name.lower(): value for name, value in response_headers}
-            data = _decompress(data, header.get("content-encoding", ""), max_bytes)
             truncated = len(data) > max_bytes
+            if args["method"] != "HEAD" and response.status not in (204, 205, 304):
+                data = _decompress(data, header.get("content-encoding", ""), max_bytes)
+            truncated = truncated or len(data) > max_bytes
             data = data[:max_bytes]
             content_type = header.get("content-type", "")
             charset = _charset(content_type, data)

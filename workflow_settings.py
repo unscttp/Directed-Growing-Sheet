@@ -12,6 +12,7 @@ from pathlib import Path
 from workflow_types import JsonDict
 
 DEFAULT_SETTINGS = Path(__file__).with_name("memory_settings.json")
+PASSIVE_EXPAND_MODES = ("current_node", "since_checkpoint", "recent")
 
 DEFAULTS: JsonDict = {
     # Write an objective checkpoint every N model decisions of one execution.
@@ -22,6 +23,8 @@ DEFAULTS: JsonDict = {
     "passive_window_seconds": 300,
     # Cut before the next request after this many calls. Keep a separate raw tail limit.
     "passive_max_calls": 30,
+    # Controls the expanded evidence only. The directory always spans the task.
+    "passive_expand_mode": "recent",
     "passive_recent_events": 30,
     "passive_phase_events": [
         "node.started", "edge.entered", "join.released", "graph.created", "phase.started"
@@ -77,7 +80,10 @@ def load_settings(
         raise ValueError(f"Unknown global settings: {sorted(unknown)}")
     settings = {**DEFAULTS, **raw}
     for name, value in settings.items():
-        if name == "passive_phase_events":
+        if name == "passive_expand_mode":
+            if value not in PASSIVE_EXPAND_MODES:
+                raise ValueError(f"passive_expand_mode must be one of {PASSIVE_EXPAND_MODES}.")
+        elif name == "passive_phase_events":
             if not isinstance(value, list) or not all(
                 isinstance(event, str) and event.strip() for event in value
             ):

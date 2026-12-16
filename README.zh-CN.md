@@ -676,10 +676,24 @@ token 间隔、节点总结，以及宿主声明的名称（先在节点的 `mem
   `browser.downloaded`、`file.downloaded`）。收到附件和保存到磁盘分别记录。
   浏览器适配器在导航结果中返回 `"downloads":[{"name":"a.zip","bytes":80}]` 时，
   `ObservedBrowser` 自动记录已确认的下载，只保留网址、名称、路径和字节数。
-- `task_memory.events` 默认展开最新一块的最后 30 条可见事件，省略 `llm.started` 等内部事件。
-  每满 10 个已关闭的块，目录就将它们合成一个二级条目（`level: 2`）。设置
+- 每满 10 个已关闭的块，目录就将它们合成一个二级条目（`level: 2`）。设置
   `react_index_fold` 为 0 可停用折叠。目录和展开区各有字符预算，`omitted_windows`
   表示预算省略的块数。目录中的 `start` 和 `end` 始终覆盖完整时段。
+
+**默认展开范围**
+
+在 `memory_settings.json` 中设置 `passive_expand_mode`，下一次决策时生效。
+
+| 取值 | `task_memory.events` 展开的记录 |
+|---|---|
+| `current_node` | 当前节点本次执行的可见事件。并行执行和重复进入同一节点各自独立。 |
+| `since_checkpoint` | 本次执行中，最近一次主动记忆检查点之后追加的可见事件。没有检查点时从本次执行开始。 |
+| `recent`（默认） | 整个任务最近的 N 条可见事件，N 由 `passive_recent_events` 设置，默认 30。 |
+
+三种模式都能跨时间块，省略 `llm.started` 等内部事件，受 `prompt_max_events` 和
+`prompt_budget_chars` 限制。每条可见事件计一条，一次工具调用可能产生多条事件。
+检查点模式不包含检查点本身，之后尚无可见事件时展开区为空。任务级整理没有当前节点，采用 `recent`。
+切换模式不会改变目录、`memory.query`、ReAct 步骤历史或主动记忆写入器收到的证据。
 
 **必要工具箱**
 
@@ -876,7 +890,8 @@ skill 可以保留运行时用过的图，下次运行时就可以从一个已�
 | `token_limit` | 8192 | 每累计使用这么多决策 token 产生一个检查点（通过 `MeteredDecision` 使用模型服务的计数，否则估算）。这是检查点间隔，不是费用上限。 |
 | `passive_window_seconds` | 300 | UTC 时间块上限，单位为秒 |
 | `passive_max_calls` | 30 | 块内调用次数上限，再次请求时另开一块 |
-| `passive_recent_events` | 30 | 最新一块默认展开的可见事件数上限 |
+| `passive_expand_mode` | `recent` | 展开范围，可选 `current_node`、`since_checkpoint`、`recent` |
+| `passive_recent_events` | 30 | 仅在 `recent` 模式下限制展开的可见事件数 |
 | `passive_phase_events` | 见 JSON | 触发分块的阶段事件名列表，空列表关闭阶段分块 |
 | `prompt_max_events` | 100 | 默认展开的事件数上限，同时限制单次查询的返回条数 |
 | `prompt_max_value_chars` | 1000 | 提示词中记忆和历史里的长字符串会被截短到此长度 |

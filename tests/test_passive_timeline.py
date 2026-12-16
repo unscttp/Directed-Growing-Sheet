@@ -12,6 +12,7 @@ from workflow_core import (
     ObservedBrowser,
     ReActAction,
     Task,
+    TaskExecution,
     WorkflowDefinition,
     WorkflowEngine,
     create_engine,
@@ -42,7 +43,7 @@ class PassiveTimelineTests(unittest.TestCase):
         event["timestamp"] = when
         return event
 
-    def test_order_calls_changes_and_latest_window(self):
+    def test_order_calls_changes_and_one_recent_event(self):
         last = self.add("2025-01-01T10:04:59.999999Z", "action.requested", action="review")
         first = self.add(
             "2025-01-01T11:00:01+01:00",
@@ -59,7 +60,7 @@ class PassiveTimelineTests(unittest.TestCase):
         self.add("2025-01-01T10:00:06Z", "tool.requested", action="tool:fs.write_text")
         latest = self.add("2025-01-01T10:05:00Z", "edge.entered", edge_id="yes")
         original = self.task.to_dict()
-        memory = task_memory(self.task)
+        memory = task_memory(self.task, recent_events=1)
         old, new = memory["objective_memory"]["index"]
         self.assertEqual(old["end"], new["start"])
         self.assertEqual(old["calls"], {"tool:fs.write_text": 2, "review": 1})
@@ -125,7 +126,7 @@ class PassiveTimelineTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             self.engine = create_engine(folder)
             self.node.allowance = "safe-default"
-            self.engine.setting_overrides["prompt_max_value_chars"] = 8
+            self.engine.setting_overrides.update(prompt_max_value_chars=8, passive_recent_events=1)
             prompts = []
 
             def model(messages):
@@ -170,7 +171,8 @@ class PassiveTimelineTests(unittest.TestCase):
             settings.write_text('{"passive_window_seconds": 60, "prompt_budget_chars": 600}')
             directory = context_memory(context)["objective_memory"]
             self.assertGreater(directory["omitted_windows"], 0)
-            self.assertEqual(directory["index"][-1]["start"], directory["expanded_start"])
+            self.assertEqual(directory["expanded_start"], "2025-01-01T10:02:00+00:00")
+            self.assertEqual(directory["included_events"], 2)
             self.assertEqual(directory["omitted_windows"] + len(directory["index"]), 4)
             args = {"start": directory["start"], "end": directory["end"], "view": "index"}
             page = context.use_tool("memory.query", args)
@@ -246,6 +248,117 @@ class PassiveTimelineTests(unittest.TestCase):
         page = ctx.use_tool("memory.query", args)
         self.assertEqual(page["index"], unfolded["objective_memory"]["index"][:2])
 
+    def test_live_expansion_modes_share_the_index_and_isolate_repeated_nodes(self):
+        earlier = self.add(START, "work.before")
+        marker = self.add("2025-01-01T10:01:00Z", "memory.checkpoint", name="review")
+        # A tie with the checkpoint is resolved by the journal's append order.
+        after = self.add(marker["timestamp"], "work.after")
+        sibling = TaskExecution.create(self.node.id)
+        self.task.executions.append(sibling)
+        record_event(self.task, "memory.checkpoint", {"name": "other"}, sibling)
+        self.task.events[-1]["timestamp"] = "2025-01-01T10:02:00Z"
+        other = self.add("2025-01-01T10:03:00Z", "work.merged")
+        other["task_id"] = "merged-source"
+        newest = self.add("2025-01-01T10:06:00Z", "work.latest")
+        self.add("2025-01-01T10:10:00Z", "llm.started")
+        original = self.task.to_dict()
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder, "memory.json")
+            path.write_text("{}")
+            self.engine = WorkflowEngine(memory_settings_path=path)
+            ctx = self.context()
+            initial = context_memory(ctx)
+            self.assertEqual(initial["objective_memory"]["expand_mode"], "recent")
+            self.assertEqual(initial["events"][-2:], [other, newest])
+            for mode, expected in (
+                ("current_node", [earlier, marker, after, newest]),
+                ("since_checkpoint", [after, newest]),
+                ("recent", [other, newest]),
+            ):
+                with self.subTest(mode=mode):
+                    path.write_text(json.dumps({
+                        "passive_expand_mode": mode, "passive_recent_events": 2,
+                    }))
+                    memory = json.loads(ctx.prompt_messages()[-1]["content"])["task_memory"]
+                    directory = memory["objective_memory"]
+                    self.assertEqual(memory["events"], expected)
+                    self.assertEqual(directory["expand_mode"], mode)
+                    self.assertEqual(directory["index"], initial["objective_memory"]["index"])
+                    checkpoint = marker["id"] if mode == "since_checkpoint" else None
+                    self.assertEqual(directory["checkpoint_event_id"], checkpoint)
+        self.assertEqual(self.task.to_dict(), original)
+
+    def test_checkpoint_expansion_after_restore_keeps_writer_evidence_independent(self):
+        self.engine.setting_overrides.update(
+            passive_expand_mode="since_checkpoint", passive_recent_events=1
+        )
+        self.node.memory_checkpoints = ["review"]
+        writer_prompts = []
+
+        def writer(messages):
+            writer_prompts.append(json.loads(messages[-1]["content"]))
+            return "Observed"
+
+        self.engine.register_memory_writer("agent", writer)
+        ctx = self.context()
+        before = self.add(START, "before")
+        another = self.add(END, "another")
+        self.assertEqual(context_memory(ctx)["events"], [before, another])
+        ctx.checkpoint("review")
+        self.assertEqual(context_memory(ctx)["events"], [])
+        self.assertIsNone(context_memory(ctx)["objective_memory"]["expanded_start"])
+        evidence = writer_prompts[0]["task_memory"]["events"]
+        self.assertEqual(evidence[:2], [before, another])
+        self.assertEqual(evidence[-1]["type"], "memory.checkpoint")
+        # An event appended after the checkpoint can have an earlier host clock.
+        later = self.add(START, "late.arrival")
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder, "task.json")
+            self.task.save(path)
+            self.task = Task.load(path)
+        restored = context_memory(self.context())
+        self.assertEqual(restored["events"], [later])
+        self.assertEqual(restored["objective_memory"]["checkpoint_event_id"], evidence[-1]["id"])
+        self.assertEqual(len(writer_prompts), 1)
+
+    def test_tool_checkpoint_excludes_earlier_events_but_preserves_react_step(self):
+        prompts = []
+
+        def model(messages):
+            payload = json.loads(messages[-1]["content"])
+            prompts.append(payload)
+            if not payload["history"]:
+                return ReActAction("tool:fs.list_directory", {"path": "."})
+            return NodeResult(values={"answer": "done"})
+
+        with tempfile.TemporaryDirectory() as folder:
+            self.engine = create_engine(folder)
+            self.engine.setting_overrides["passive_expand_mode"] = "since_checkpoint"
+            self.engine.register_llm("agent", model, memory_writer=False)
+            result = self.engine.run_execution(self.workflow, self.task, self.task.executions[0])
+        self.assertEqual(result.status, "completed", result.error)
+        self.assertEqual(len(prompts), 2)
+        self.assertEqual(prompts[1]["history"][0]["action"]["name"], "tool:fs.list_directory")
+        checkpoint_names = {
+            e["id"]: e["details"]["name"] for e in self.task.events
+            if e["type"] == "memory.checkpoint"
+        }
+        for prompt, name in zip(prompts, ("node_start", "tool"), strict=True):
+            memory = prompt["task_memory"]
+            marker = memory["objective_memory"]["checkpoint_event_id"]
+            self.assertEqual(checkpoint_names[marker], name)
+            self.assertEqual(memory["events"], [])
+
+    def test_expansion_modes_respect_limits_and_reject_unknown_values(self):
+        for mode in ("current_node", "since_checkpoint", "recent"):
+            self.engine.setting_overrides.update(passive_expand_mode=mode, prompt_max_events=1)
+            self.add(START, "first")
+            last = self.add(START, "last")
+            self.assertEqual(context_memory(self.context())["events"], [last])
+        for invalid in ("node", "all", "", 1, None, [], {}):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "expand_mode"):
+                load_settings(overrides={"passive_expand_mode": invalid})
+
     def test_identical_timestamps_have_exact_group_and_leaf_lookups(self):
         self.engine.setting_overrides.update(passive_max_calls=1, react_index_fold=2)
         for name in ("one", "two", "three"):
@@ -279,7 +392,7 @@ class PassiveTimelineTests(unittest.TestCase):
         self.assertEqual(wait["note"], "等待审批 40 分钟")
         self.assertEqual(after["boundary"], "approval")
         self.assertEqual(after["start"], "2025-01-01T10:42:32+00:00")
-        self.assertEqual(memory["events"][0]["type"], "approval.resolved")
+        self.assertEqual(memory["events"][-2]["type"], "approval.resolved")
         self.assertEqual(self.task.to_dict(), original)
         args = {"start": before["start"], "end": before["end"], "view": "index"}
         self.assertEqual(self.context().use_tool("memory.query", args)["index"], [before])

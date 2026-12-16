@@ -1,6 +1,6 @@
 """Mandatory JSON task journal (objective memory) and its bounded prompt view.
 
-The full task journal backs a time index, its latest expanded window and
+The full task journal backs a time index, configurable expanded evidence and
 read-only range queries. Checkpoint writers still receive their own evidence.
 Runtime events are data, never instructions.
 """
@@ -17,7 +17,7 @@ from itertools import islice
 from typing import Any
 
 from workflow_passive_summary import fold_windows
-from workflow_settings import DEFAULTS
+from workflow_settings import DEFAULTS, PASSIVE_EXPAND_MODES
 from workflow_timeline import Timeline, utc_time
 from workflow_types import JsonDict
 from workflow_utils import new_id
@@ -261,6 +261,27 @@ def query_memory(task, arguments: JsonDict, settings: JsonDict, call_id: str) ->
     }
 
 
+def _expansion_scope(task, timeline, mode, execution_id):
+    """Determine checkpoint membership in append order, then present it in event time."""
+    checkpoint_id = None
+    selected = None
+    if mode != "recent":
+        selected = set()
+        for event in reversed(task.events):
+            if event.get("task_id") != task.id or event.get("execution_id") != execution_id:
+                continue
+            if mode == "since_checkpoint" and event["type"] == "memory.checkpoint":
+                checkpoint_id = event["id"]
+                break
+            selected.add(event["id"])
+    visible = [
+        event for _, event in timeline.rows
+        if event["type"] not in PROMPT_HIDDEN_EVENT_TYPES
+        and (selected is None or event["id"] in selected)
+    ]
+    return visible, checkpoint_id
+
+
 def task_memory(
     task,
     *,
@@ -270,36 +291,46 @@ def task_memory(
     window_seconds: int = DEFAULTS["passive_window_seconds"],
     max_calls: int = DEFAULTS["passive_max_calls"],
     phase_events: Iterable[str] | None = None,
+    expand_mode: str = DEFAULTS["passive_expand_mode"],
+    execution_id: str | None = None,
     recent_events: int = DEFAULTS["passive_recent_events"],
     index_fold: int = DEFAULTS["react_index_fold"],
     events: Iterable[JsonDict] | None = None,
 ) -> JsonDict:
-    """A bounded directory and latest window, or just the supplied checkpoint evidence."""
+    """A task-wide directory and a bounded expansion, or explicit writer evidence.
+
+    Without a current execution (e.g. task consolidation), show recent task activity.
+    """
     directory = {}
     if events is None:
+        if expand_mode not in PASSIVE_EXPAND_MODES:
+            raise ValueError(f"Unknown passive_expand_mode: {expand_mode!r}.")
+        if execution_id is None:
+            expand_mode = "recent"
         timeline = Timeline(
             task.events, window_seconds, max_calls=max_calls, phase_events=phase_events
         )
-        summaries = []
-        latest = []
-        for summary, latest in timeline.windows():
-            summaries.append(summary)
+        summaries = [summary for summary, _ in timeline.windows()]
         index = fold_windows(summaries, index_fold)
         shown = _page(reversed(index), len(index), budget_chars, max_value_chars)
+        visible, checkpoint_id = _expansion_scope(task, timeline, expand_mode, execution_id)
+        limit = min(max_events, recent_events) if expand_mode == "recent" else max_events
+        window = _page(reversed(visible), limit, budget_chars, max_value_chars)[::-1]
         directory = {
             "window_seconds": window_seconds,
             "max_calls": max_calls,
-            "recent_limit": min(max_events, recent_events),
+            "expand_mode": expand_mode,
+            "recent_limit": limit if expand_mode == "recent" else None,
+            "checkpoint_event_id": checkpoint_id,
+            "eligible_events": len(visible),
             "window_count": len(summaries),
             "start": summaries[0]["start"] if summaries else None,
             "end": summaries[-1]["end"] if summaries else None,
-            "expanded_start": summaries[-1]["start"] if summaries else None,
+            "expanded_start": utc_time(window[0]["timestamp"]).isoformat() if window else None,
             "index": shown[::-1],
             "omitted_windows": len(summaries) - sum(w.get("window_count", 1) for w in shown),
             "undated_events": timeline.undated,
         }
-        visible = (e for e in reversed(latest) if e["type"] not in PROMPT_HIDDEN_EVENT_TYPES)
-        window = _page(visible, min(max_events, recent_events), budget_chars, max_value_chars)[::-1]
     else:
         window, _ = newest_within(
             list(events),
@@ -334,6 +365,7 @@ def timeline_settings(settings: JsonDict) -> JsonDict:
         "window_seconds": settings["passive_window_seconds"],
         "max_calls": settings["passive_max_calls"],
         "phase_events": settings["passive_phase_events"],
+        "expand_mode": settings["passive_expand_mode"],
         "recent_events": settings["passive_recent_events"],
         "index_fold": settings["react_index_fold"],
     }
@@ -347,6 +379,7 @@ def context_memory(context, events: Iterable[JsonDict] | None = None) -> JsonDic
         max_events=settings["prompt_max_events"],
         max_value_chars=settings["prompt_max_value_chars"],
         budget_chars=settings["prompt_budget_chars"],
+        execution_id=context.execution.id,
         events=events,
         **timeline_settings(settings),
     )

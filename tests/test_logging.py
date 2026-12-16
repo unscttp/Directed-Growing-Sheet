@@ -101,6 +101,7 @@ class LoggingTests(unittest.TestCase):
         self.assertIn("approval.consumed", self.types())
 
     def test_llm_receives_previous_node_and_tool_memory(self):
+        self.engine.setting_overrides["passive_expand_mode"] = "current_node"
         self.workflow.nodes.append(NodeDefinition("b", "reader"))
         self.workflow.edges.append(EdgeDefinition("a", "b"))
         self.engine.register(
@@ -123,6 +124,8 @@ class LoggingTests(unittest.TestCase):
         )
         self.engine.run_execution(self.workflow, self.task, self.task.executions[-1])
         latest = prompts[0]["task_memory"]["events"]
+        self.assertIn("edge.entered", {e["type"] for e in latest})
+        self.assertTrue(all(e["execution_id"] == self.task.executions[-1].id for e in latest))
         self.assertNotIn("tool.completed", {e["type"] for e in latest})
         self.assertNotIn("llm.started", {e["type"] for e in latest})
         events = prompts[1]["history"][-1]["observation"]["events"]

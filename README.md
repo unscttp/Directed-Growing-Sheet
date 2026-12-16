@@ -820,12 +820,26 @@ model calls. The journal retains append order. The index uses event time.
   `browser.downloaded` and `file.downloaded`. A local save has its own file event.
   A navigator may return confirmed transfers in `"downloads":[{"name":"a.zip","bytes":80}]`.
   `ObservedBrowser` records only the URL, name, path and byte count.
-- `task_memory.events` expands up to 30 recent visible events in the newest
-  window. It omits bookkeeping such as `llm.started`. By default every 10
-  closed windows form a second-level entry (`level: 2`). Set
+- By default every 10 closed windows form a second-level entry (`level: 2`). Set
   `react_index_fold` to 0 to disable folding. The directory and expansion
   each have a character budget. The directory's `start` and `end` still
   cover the entire timeline when `omitted_windows` is positive.
+
+**Expanded events.** Set `passive_expand_mode` in `memory_settings.json` to
+change what the next decision sees.
+
+| Mode | Records in `task_memory.events` |
+|---|---|
+| `current_node` | Visible events from this node execution. Parallel and repeat visits stay separate. |
+| `since_checkpoint` | Visible events appended after this execution's last active-memory checkpoint, or from the start of this execution if there is none. |
+| `recent` (default) | The newest N visible events across the task. `passive_recent_events` defaults to 30. |
+
+All modes can span windows. They omit bookkeeping such as `llm.started` and
+respect `prompt_max_events` and `prompt_budget_chars`. Each visible event
+counts once. One tool call may generate several events. The checkpoint itself
+is excluded, so the expansion can be empty just after a checkpoint. Task-wide
+consolidation uses `recent` because it has no current execution. These modes
+leave the directory, `memory.query`, ReAct history and writer evidence intact.
 
 **Essential tools.** The read-only `essential_tools` catalog is separate from
 `available_tools`. The built-in `memory.query` reads only this task's records.
@@ -1072,7 +1086,8 @@ again on every use. Omitted keys take the defaults; unknown keys are errors.
 | `token_limit` | 8192 | Checkpoint each time this many decision tokens are used (provider counts via `MeteredDecision`, otherwise estimated). This is a checkpoint interval, not a spending cap. |
 | `passive_window_seconds` | 300 | Maximum UTC window duration in seconds |
 | `passive_max_calls` | 30 | Requests per window before the next call starts a new one |
-| `passive_recent_events` | 30 | Visible events expanded in the latest window |
+| `passive_expand_mode` | `recent` | Expansion scope, one of `current_node`, `since_checkpoint`, `recent` |
+| `passive_recent_events` | 30 | Maximum visible events for `recent` mode only |
 | `passive_phase_events` | See JSON | Event names marking phase starts. An empty array disables phase cuts |
 | `prompt_max_events` | 100 | Maximum expanded events or rows per query page |
 | `prompt_max_value_chars` | 1000 | Longer strings in prompt memory and history are shortened |

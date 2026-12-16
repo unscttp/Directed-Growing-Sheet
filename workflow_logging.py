@@ -136,17 +136,25 @@ def newest_within(
     return kept, len(items) - len(kept)
 
 
-def _event_view(event: JsonDict, limit: int) -> JsonDict:
-    # Keep IDs and timestamps usable even under very small string limits.
+def _public_event(event: JsonDict) -> JsonDict:
+    """Keep private backend configuration out of all journal views."""
     details = event.get("details", {})
     if not isinstance(details, dict):
-        return {**event, "details": shorten(details, limit)}
+        return event
     # The journal can hold backend configuration that was never in the model's catalog.
     if event["type"] in ("tool.executing", "tool.added", "tool.updated"):
         details = _without_tool_config(details)
     elif event["type"] == "approval.requested" and isinstance(details.get("details"), dict):
         details = {**details, "details": _without_tool_config(details["details"])}
+    return {**event, "details": details}
+
+
+def _event_view(event: JsonDict, limit: int) -> JsonDict:
+    # Keep IDs and timestamps usable for directory queries and pagination.
+    details = _public_event(event)["details"]
     view = shorten(details, limit)
+    if not isinstance(details, dict):
+        return {**event, "details": view}
     for key in ("action", "call_id"):
         if isinstance(details.get(key), str):
             view[key] = details[key]
@@ -294,7 +302,7 @@ def task_memory(
     expand_mode: str = DEFAULTS["passive_expand_mode"],
     execution_id: str | None = None,
     recent_events: int = DEFAULTS["passive_recent_events"],
-    index_fold: int = DEFAULTS["react_index_fold"],
+    index_fold: int = DEFAULTS["passive_index_fold"],
     events: Iterable[JsonDict] | None = None,
 ) -> JsonDict:
     """A task-wide directory and a bounded expansion, or explicit writer evidence.
@@ -337,7 +345,7 @@ def task_memory(
             max_items=max_events,
             budget_chars=budget_chars,
             max_value_chars=max_value_chars,
-            shorten_item=_event_view,
+            shorten_item=lambda event, limit: shorten(_public_event(event), limit),
         )
     notes = task.active_memory["current"]
     kept_notes, omitted_notes = newest_within(
@@ -359,15 +367,30 @@ def task_memory(
     }
 
 
+def recent_task_memory(task, settings: JsonDict) -> JsonDict:
+    """Original append-order event tail for selectors and knowledge consolidation.
+
+    These readers cannot page through the decision prompt's event directory.
+    Checkpoint writers separately supply their own explicit evidence.
+    """
+    return task_memory(
+        task,
+        max_events=settings["prompt_max_events"],
+        max_value_chars=settings["prompt_max_value_chars"],
+        budget_chars=settings["prompt_budget_chars"],
+        events=(e for e in task.events if e["type"] not in PROMPT_HIDDEN_EVENT_TYPES),
+    )
+
+
 def timeline_settings(settings: JsonDict) -> JsonDict:
-    """Use the same passive view for every prompt that includes task memory."""
+    """Options for the event directory shown in a node's decision prompt."""
     return {
         "window_seconds": settings["passive_window_seconds"],
         "max_calls": settings["passive_max_calls"],
         "phase_events": settings["passive_phase_events"],
         "expand_mode": settings["passive_expand_mode"],
         "recent_events": settings["passive_recent_events"],
-        "index_fold": settings["react_index_fold"],
+        "index_fold": settings["passive_index_fold"],
     }
 
 

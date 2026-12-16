@@ -204,7 +204,7 @@ class PassiveTimelineTests(unittest.TestCase):
 
     def test_call_and_phase_cuts_are_stable_under_range_queries(self):
         self.engine.setting_overrides.update(
-            passive_max_calls=2, passive_phase_events=["custom.phase"], react_index_fold=0
+            passive_max_calls=2, passive_phase_events=["custom.phase"], passive_index_fold=0
         )
         first = self.add("2025-01-01T10:00:01Z", "tool.requested", action="tool:one")
         self.add("2025-01-01T10:00:02Z", "tool.completed", call_id=first["id"])
@@ -222,12 +222,12 @@ class PassiveTimelineTests(unittest.TestCase):
         self.assertEqual(clipped[1:], index[1:])
         for invalid in ({"passive_max_calls": 0}, {"passive_recent_events": False},
                         {"passive_phase_events": "node.started"}, {"passive_phase_events": [""]},
-                        {"react_index_fold": -1}):
+                        {"passive_index_fold": -1}):
             with self.assertRaises(ValueError):
                 load_settings(overrides=invalid)
 
     def test_recent_limit_and_second_level_directory(self):
-        self.engine.setting_overrides.update(react_index_fold=2)
+        self.engine.setting_overrides.update(passive_index_fold=2)
         for minute in (1, 2, 3, 4):
             self.add(f"2025-01-01T10:0{minute}:00Z", "phase.started")
         for second in range(1, 36):
@@ -239,11 +239,11 @@ class PassiveTimelineTests(unittest.TestCase):
         self.assertEqual((group["level"], second["window_count"]), (2, 2))
         self.assertEqual(recent["event_count"], 36)
         self.assertEqual(memory["objective_memory"]["omitted_windows"], 0)
-        self.engine.setting_overrides.update(react_index_fold=0, passive_recent_events=3)
+        self.engine.setting_overrides.update(passive_index_fold=0, passive_recent_events=3)
         unfolded = context_memory(ctx)
         self.assertEqual(len(unfolded["events"]), 3)
         self.assertEqual(len(unfolded["objective_memory"]["index"]), 5)
-        self.engine.setting_overrides["react_index_fold"] = 2
+        self.engine.setting_overrides["passive_index_fold"] = 2
         args = {"start": group["start"], "end": group["end"], "view": "index"}
         page = ctx.use_tool("memory.query", args)
         self.assertEqual(page["index"], unfolded["objective_memory"]["index"][:2])
@@ -360,7 +360,7 @@ class PassiveTimelineTests(unittest.TestCase):
                 load_settings(overrides={"passive_expand_mode": invalid})
 
     def test_identical_timestamps_have_exact_group_and_leaf_lookups(self):
-        self.engine.setting_overrides.update(passive_max_calls=1, react_index_fold=2)
+        self.engine.setting_overrides.update(passive_max_calls=1, passive_index_fold=2)
         for name in ("one", "two", "three"):
             self.add(START, "tool.requested", action=name)
         ctx = self.context()
@@ -476,3 +476,93 @@ class PassiveTimelineTests(unittest.TestCase):
             self.context().prompt_context
         page = self.context().use_tool("memory.query", {"start": START, "end": END})
         self.assertEqual(page["total"], 1)
+
+    def test_event_settings_leave_routing_knowledge_and_writer_evidence_unchanged(self):
+        from workflow_core import EdgeDefinition, KnowledgeStore
+
+        self.node.routing = {"mode": "llm"}
+        self.node.memory_checkpoints = ["review"]
+        self.workflow.nodes.extend([NodeDefinition("a", "agent"), NodeDefinition("b", "agent")])
+        self.workflow.edges.extend([
+            EdgeDefinition("review", "a", id="a"), EdgeDefinition("review", "b", id="b")
+        ])
+        self.engine.setting_overrides.update(
+            passive_expand_mode="since_checkpoint", passive_recent_events=1, passive_index_fold=2
+        )
+        writer_inputs, routes = [], []
+
+        def writer(messages):
+            writer_inputs.append(json.loads(messages[-1]["content"])["task_memory"])
+            return "Checked"
+
+        def select(messages):
+            routes.append(json.loads(messages[-1]["content"])["task_memory"])
+            return {"edges": ["a"], "reason": "First eligible route"}
+
+        def work(ctx):
+            ctx.record_activity("before.review", {})
+            ctx.checkpoint("review")
+            ctx.record_activity("after.review", {})
+            self.assertEqual([e["type"] for e in context_memory(ctx)["events"]], ["after.review"])
+            return NodeResult(values={"answer": "done"})
+
+        self.engine.register("agent", work)
+        self.engine.register_memory_writer("agent", writer)
+        self.engine.register_branch_selector("agent", select)
+        result = self.engine.run_execution(self.workflow, self.task, self.task.executions[0])
+        self.assertEqual(result.status, "completed", result.error)
+        self.assertEqual(len(routes), 1)
+        self.assertEqual(
+            [e["type"] for e in writer_inputs[1]["events"]],
+            ["memory.writer_started", "memory.appended", "before.review", "memory.checkpoint"],
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            self.engine.knowledge = KnowledgeStore(folder)
+            messages = self.engine.knowledge_tools._consolidation_messages(
+                self.task, ["support"], self.engine.settings()
+            )
+        consolidation = json.loads(messages[-1]["content"])["task_memory"]
+        for memory in [*routes, consolidation, *writer_inputs]:
+            self.assertNotIn("index", memory["objective_memory"])
+        for memory in (routes[0], consolidation):
+            kinds = [e["type"] for e in memory["events"]]
+            self.assertIn("before.review", kinds)
+            self.assertIn("after.review", kinds)
+            self.assertNotIn("memory.writer_started", kinds)
+
+    def test_react_archive_and_read_are_independent_of_event_directory(self):
+        self.node.allowance = "none"
+        self.engine.allowances.register(AllowanceSet("none", []))
+        ctx = self.context()
+        steps = [
+            {"action": {"name": "tool:work", "arguments": {}}, "observation": n}
+            for n in range(16)
+        ]
+        ctx.execution.local["react"] = steps
+        for minute in range(1, 6):
+            self.add(f"2025-01-01T10:0{minute}:00Z", "phase.started")
+
+        def prompt():
+            return json.loads(ctx.prompt_messages(steps)[-1]["content"])
+
+        def directory(payload):
+            return payload["task_memory"]["objective_memory"]["index"]
+
+        before = prompt()
+        self.assertEqual([s["step"] for s in before["history"]], [12, 13, 14, 15, 16])
+        self.assertEqual(len(before["history_index"]["steps"]), 2)
+        self.assertEqual([t["name"] for t in before["available_tools"]], ["history.read"])
+        self.assertEqual([t["name"] for t in before["essential_tools"]], ["memory.query"])
+        self.engine.setting_overrides.update(passive_index_fold=2, passive_expand_mode="current_node")
+        changed = prompt()
+        self.assertNotEqual(directory(before), directory(changed))
+        self.assertEqual(before["history_index"], changed["history_index"])
+        self.assertEqual(before["history"], changed["history"])
+        self.engine.setting_overrides["react_index_fold"] = 0
+        unfolded = prompt()
+        self.assertEqual(directory(changed), directory(unfolded))
+        self.assertEqual(len(unfolded["history_index"]["steps"]), 11)
+        result = ctx.use_tool("history.read", {"steps": "1"})
+        self.assertEqual(result["steps"][0]["observation"], 0)
+        self.assertEqual(self.task.events[-1]["type"], "memory.checkpoint")
+        self.assertEqual(self.task.events[-1]["details"]["name"], "tool")

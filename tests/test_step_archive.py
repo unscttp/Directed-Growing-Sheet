@@ -82,7 +82,7 @@ class StepArchiveTests(unittest.TestCase):
         self.assertEqual(len(lines), 8)
         self.assertEqual(last["history_omitted_older_steps"], 7)
         # history.read is offered once steps are archived, and only then.
-        names = lambda payload: [t["name"] for t in payload["essential_tools"]]  # noqa: E731
+        names = lambda payload: [t["name"] for t in payload["available_tools"]]  # noqa: E731
         self.assertNotIn("history.read", names(self.payloads[5]))
         self.assertIn("history.read", names(self.payloads[6]))
 
@@ -142,11 +142,10 @@ class StepArchiveTests(unittest.TestCase):
         self.assertEqual(result.status, "completed", result.error)
         indexed, final = self.payloads[-2:]
         self.assertEqual(indexed["history_index"]["steps"], ["#1 work - did item 1"])
-        self.assertEqual([t["name"] for t in indexed["essential_tools"]].count("history.read"), 1)
+        self.assertEqual([t["name"] for t in indexed["available_tools"]].count("history.read"), 1)
         recalled = final["history"][-1]["observation"]["steps"]
         self.assertEqual(recalled[0]["observation"]["done"], 1)
         self.assertEqual(final["available_tools"], [])
-        self.assertEqual(final["essential_tools"], [])
         self.assertNotIn("history_read", final["history_index"]["note"])
 
     def test_read_bounds_are_checked_before_expanding_a_range(self):

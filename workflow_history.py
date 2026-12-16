@@ -37,7 +37,7 @@ MAX_READ_STEPS = 10
 STEPS = re.compile(r"^\s*\d+(\s*-\s*\d+)?(\s*,\s*\d+(\s*-\s*\d+)?)*\s*$")
 INDEX_NOTE = (
     "Earlier steps of this node, archived to save space. Their full records are "
-    'kept: read any of them with the tool listed as "history.read" in essential_tools '
+    'kept: read any of them with the tool listed as "history.read" in available_tools '
     '(step numbers such as "7", "3,9" '
     'or "11-20"). Failed steps are not archived; they appear in full below.'
 )

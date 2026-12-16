@@ -677,7 +677,7 @@ token 间隔、节点总结，以及宿主声明的名称（先在节点的 `mem
   浏览器适配器在导航结果中返回 `"downloads":[{"name":"a.zip","bytes":80}]` 时，
   `ObservedBrowser` 自动记录已确认的下载，只保留网址、名称、路径和字节数。
 - 每满 10 个已关闭的块，目录就将它们合成一个二级条目（`level: 2`）。设置
-  `react_index_fold` 为 0 可停用折叠。目录和展开区各有字符预算，`omitted_windows`
+  `passive_index_fold` 为 0 可停用事件目录折叠。目录和展开区各有字符预算，`omitted_windows`
   表示预算省略的块数。目录中的 `start` 和 `end` 始终覆盖完整时段。
 
 **默认展开范围**
@@ -692,15 +692,18 @@ token 间隔、节点总结，以及宿主声明的名称（先在节点的 `mem
 
 三种模式都能跨时间块，省略 `llm.started` 等内部事件，受 `prompt_max_events` 和
 `prompt_budget_chars` 限制。每条可见事件计一条，一次工具调用可能产生多条事件。
-检查点模式不包含检查点本身，之后尚无可见事件时展开区为空。任务级整理没有当前节点，采用 `recent`。
-切换模式不会改变目录、`memory.query`、ReAct 步骤历史或主动记忆写入器收到的证据。
+检查点模式不包含检查点本身，之后尚无可见事件时展开区为空。
+这三种模式只影响节点决策提示词中由 `record_event` 写入的事件日志。切换模式不会改变
+目录、`memory.query`、ReAct 步骤历史或主动记忆写入器收到的检查点证据。
+选路和长期知识整理继续按日志追加顺序读取最近的可见事件，沿用原来的数量和字符预算。
 
 **必要工具箱**
 
 `essential_tools` 与普通的 `available_tools` 分开。只读的 `memory.query` 只能查询当前任务。
-公开版还在当前节点有已归档的 ReAct 步骤时提供 `history.read`。
+节点有已归档的 ReAct 步骤时，`history.read` 照常出现在 `available_tools`，免 allowance 检查，
+并保留工具调用检查点。步骤折叠用 `react_index_fold`，独立于事件目录的 `passive_index_fold`。
 节点和父图的 allowance 不过滤这些系统工具。本地工具和 MCP 不能注册为系统工具。
-系统查询仍记入客观日志，不触发工具调用专用的主动记忆写入。正常的轮数、token 和节点检查点照常工作。
+`memory.query` 仍记入客观日志，不触发工具调用专用的主动记忆写入。正常的轮数、token 和节点检查点照常工作。
 自定义模型适配器需同时读取两个工具列表，内置适配器会自动处理。
 
 将二级条目的 `start`、`end` 和 `bounds` 传给 `memory.query`，设置 `view` 为 `index` 即可展开到原始分块。
@@ -891,13 +894,14 @@ skill 可以保留运行时用过的图，下次运行时就可以从一个已�
 | `passive_window_seconds` | 300 | UTC 时间块上限，单位为秒 |
 | `passive_max_calls` | 30 | 块内调用次数上限，再次请求时另开一块 |
 | `passive_expand_mode` | `recent` | 展开范围，可选 `current_node`、`since_checkpoint`、`recent` |
+| `passive_index_fold` | 10 | 每个事件目录条目包含的已关闭块数，0 表示不折叠 |
 | `passive_recent_events` | 30 | 仅在 `recent` 模式下限制展开的可见事件数 |
 | `passive_phase_events` | 见 JSON | 触发分块的阶段事件名列表，空列表关闭阶段分块 |
 | `prompt_max_events` | 100 | 默认展开的事件数上限，同时限制单次查询的返回条数 |
 | `prompt_max_value_chars` | 1000 | 提示词中记忆和历史里的长字符串会被截短到此长度 |
 | `prompt_budget_chars` | 30000 | 目录、展开的事件、查询单页、笔记、历史各自的字符预算（中文、日文、韩文字符按四个计） |
 | `react_full_steps` | 5 | 完整发送的最新 ReAct 步数；更早的步骤变成索引（失败的步骤始终完整保留） |
-| `react_index_fold` | 10 | 每组归档的 ReAct 步数或已关闭的被动记忆块数，0 表示不折叠 |
+| `react_index_fold` | 10 | 每组归档的 ReAct 步数，0 表示不折叠 |
 | `prompt_knowledge_chars` | 6000 | 提示词中知识索引的字符预算 |
 | `knowledge_human_review` | true | 所有知识提案都需人工审核；设为 `false` 时，未使用外部内容的任务提出的提案自动生效 |
 | `knowledge_consolidate_on_finish` | true | 任务完成或失败时，向知识写入器询问值得保留的经验 |

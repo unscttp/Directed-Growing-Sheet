@@ -29,6 +29,8 @@ DEFAULTS: JsonDict = {
     "passive_phase_events": [
         "node.started", "edge.entered", "join.released", "graph.created", "phase.started"
     ],
+    # Closed event windows per directory entry. Independent of ReAct step folding.
+    "passive_index_fold": 10,
     # Also caps checkpoint evidence and the number of rows on a memory.query page.
     "prompt_max_events": 100,
     # Longer strings inside prompt memory and history are cut to this many characters.
@@ -64,7 +66,7 @@ DEFAULTS: JsonDict = {
     "model_retry_max_delay_seconds": 30,
 }
 
-_MINIMUM = {"graph_max_depth": 0, "model_retry_attempts": 0, "react_index_fold": 0}
+_MINIMUM = {"graph_max_depth": 0, "model_retry_attempts": 0, "react_index_fold": 0, "passive_index_fold": 0}
 
 
 def load_settings(

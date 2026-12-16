@@ -11,7 +11,7 @@ import copy
 import json
 
 from workflow_approvals import HumanCheckRequired
-from workflow_logging import MEMORY_RULE, context_memory, record_event
+from workflow_logging import MEMORY_RULE, recent_task_memory, record_event
 from workflow_memory import append_active_memory
 from workflow_utils import new_id
 
@@ -57,7 +57,7 @@ def _ask_selector(context, eligible, selector) -> tuple[list[str], str]:
             {"id": context.workflow.edge_key(edge), "definition": edge.to_dict()}
             for edge in eligible
         ],
-        "task_memory": context_memory(context),
+        "task_memory": recent_task_memory(context.task, context.settings),
     }
     response = selector(
         [

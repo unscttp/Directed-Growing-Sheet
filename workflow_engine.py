@@ -31,7 +31,7 @@ from workflow_edge_checks import EdgeCheckContext, EntryCheck
 from workflow_essential_tools import ESSENTIAL_ACTIONS, ESSENTIAL_NAMES, EssentialTools
 from workflow_executions import Task, TaskExecution
 from workflow_graph_tools import GraphTools
-from workflow_history import HISTORY_TOOL
+from workflow_history import HISTORY_TOOL, HistoryTools
 from workflow_hooks import PostRunHook, PreRunHook, require_post_run_human_check
 from workflow_joins import TaskPool
 from workflow_knowledge import KnowledgeStore
@@ -60,7 +60,7 @@ from workflow_types import JsonDict, NodeHandler
 from workflow_utils import get_value, set_value
 
 NODE_RESULT_STATUSES = ("completed", "waiting", "failed")
-RESERVED_TOOL_NAMES = ("graph.create", *ESSENTIAL_NAMES)
+RESERVED_TOOL_NAMES = ("graph.create", HISTORY_TOOL, *ESSENTIAL_NAMES)
 
 # Kinds of host code a model-generated graph may reference only when the host
 # registered it with ``generated_graphs=True``.
@@ -127,6 +127,7 @@ class WorkflowEngine:
         }
         self.mcp_servers: dict[str, MCPToolModule] = {}
         self.graph_tools = GraphTools(self)
+        self.history_tools = HistoryTools()
         self.essential_tools = EssentialTools()
         self.knowledge_tools = KnowledgeTools(self)
         self.knowledge: KnowledgeStore | None = None
@@ -473,9 +474,10 @@ class WorkflowEngine:
         if history is not None:
             prompt.update(view)
         if "history_index" in view and not getattr(context, "react_final_round", False):
-            prompt["essential_tools"].extend(
-                tool_prompt_descriptions([self.essential_tools.get_tool(HISTORY_TOOL)], None)
+            prompt["available_tools"].extend(
+                tool_prompt_descriptions([self.history_tools.get_tool(HISTORY_TOOL)], None)
             )
+            prompt["tool_catalog_available"] = True
         return prompt
 
     # ------------------------------------------------------------------
@@ -572,7 +574,9 @@ class WorkflowEngine:
         module, server = self.tools, None
         if name in ESSENTIAL_NAMES:
             return self.essential_tools.get_tool(name), self.essential_tools, None
-        if name == "graph.create":
+        if name == HISTORY_TOOL:
+            module = self.history_tools
+        elif name == "graph.create":
             module = self.graph_tools
         elif name.startswith(KNOWLEDGE_TOOL_PREFIX):
             module = self.knowledge_tools
@@ -630,7 +634,7 @@ class WorkflowEngine:
         tool, module, server = (
             self._resolve_tool(context, action) if is_tool else (None, None, None)
         )
-        if module is not self.essential_tools:
+        if module is not self.essential_tools and module is not self.history_tools:
             self._check_permissions(context, action, tool, arguments)
 
         if tool is None:

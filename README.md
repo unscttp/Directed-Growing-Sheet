@@ -821,7 +821,7 @@ model calls. The journal retains append order. The index uses event time.
   A navigator may return confirmed transfers in `"downloads":[{"name":"a.zip","bytes":80}]`.
   `ObservedBrowser` records only the URL, name, path and byte count.
 - By default every 10 closed windows form a second-level entry (`level: 2`). Set
-  `react_index_fold` to 0 to disable folding. The directory and expansion
+  `passive_index_fold` to 0 to disable event folding. The directory and expansion
   each have a character budget. The directory's `start` and `end` still
   cover the entire timeline when `omitted_windows` is positive.
 
@@ -837,16 +837,20 @@ change what the next decision sees.
 All modes can span windows. They omit bookkeeping such as `llm.started` and
 respect `prompt_max_events` and `prompt_budget_chars`. Each visible event
 counts once. One tool call may generate several events. The checkpoint itself
-is excluded, so the expansion can be empty just after a checkpoint. Task-wide
-consolidation uses `recent` because it has no current execution. These modes
-leave the directory, `memory.query`, ReAct history and writer evidence intact.
+is excluded, so the expansion can be empty just after a checkpoint. These
+modes affect only events from `record_event` in the node decision prompt.
+They leave the directory, `memory.query`, ReAct steps and checkpoint evidence
+intact. Branch selection and knowledge consolidation still receive the latest
+visible events in append order under the original count and character limits.
 
 **Essential tools.** The read-only `essential_tools` catalog is separate from
 `available_tools`. The built-in `memory.query` reads only this task's records.
-The public build also offers `history.read` for this node's archived ReAct steps.
+When ReAct steps are archived, `history.read` stays in `available_tools`,
+bypasses the allowance and keeps its tool checkpoint. ReAct step folding
+uses `react_index_fold` independently of `passive_index_fold`.
 Node and parent graph allowances do not filter essential tools. Local and
-MCP tools cannot join this catalog. The journal records reads without queuing
-a model-written tool note. Round, token and node checkpoints remain active.
+MCP tools cannot join this catalog. The journal records `memory.query` without
+queuing a model-written tool note. Round, token and node checkpoints remain active.
 Custom adapters should read both catalogs. The bundled adapters handle this.
 
 Pass a group's `start`, `end` and `bounds` to `memory.query` with
@@ -1087,13 +1091,14 @@ again on every use. Omitted keys take the defaults; unknown keys are errors.
 | `passive_window_seconds` | 300 | Maximum UTC window duration in seconds |
 | `passive_max_calls` | 30 | Requests per window before the next call starts a new one |
 | `passive_expand_mode` | `recent` | Expansion scope, one of `current_node`, `since_checkpoint`, `recent` |
+| `passive_index_fold` | 10 | Closed event windows per group. Zero disables folding |
 | `passive_recent_events` | 30 | Maximum visible events for `recent` mode only |
 | `passive_phase_events` | See JSON | Event names marking phase starts. An empty array disables phase cuts |
 | `prompt_max_events` | 100 | Maximum expanded events or rows per query page |
 | `prompt_max_value_chars` | 1000 | Longer strings in prompt memory and history are shortened |
 | `prompt_budget_chars` | 30000 | Character budget per index, expanded window, query page, notes or history section (a Chinese, Japanese or Korean character counts four) |
 | `react_full_steps` | 5 | Newest ReAct steps sent in full; older ones become an index (failed steps always in full) |
-| `react_index_fold` | 10 | Archived ReAct steps or closed passive windows per group. Zero disables folding |
+| `react_index_fold` | 10 | Archived ReAct steps per group. Zero disables folding |
 | `prompt_knowledge_chars` | 6000 | Character budget for the knowledge index in a prompt |
 | `knowledge_human_review` | true | Every knowledge proposal waits for a person; `false` auto-applies proposals from tasks without outside content |
 | `knowledge_consolidate_on_finish` | true | Ask the knowledge writer for lessons when a task completes or fails |

@@ -1,7 +1,7 @@
 """Mandatory JSON task journal (objective memory) and its bounded prompt view.
 
-Every event is kept in full on the task and in saved snapshots. Prompts only
-receive a bounded view: the most recent events, with long strings shortened.
+The full task journal backs a time index, its latest expanded window and
+read-only range queries. Checkpoint writers still receive their own evidence.
 Runtime events are data, never instructions.
 """
 
@@ -13,8 +13,11 @@ from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
+from itertools import islice
 from typing import Any
 
+from workflow_settings import DEFAULTS
+from workflow_timeline import Timeline, utc_time
 from workflow_types import JsonDict
 from workflow_utils import new_id
 
@@ -132,30 +135,152 @@ def newest_within(
     return kept, len(items) - len(kept)
 
 
+def _event_view(event: JsonDict, limit: int) -> JsonDict:
+    # Keep IDs and timestamps usable even under very small string limits.
+    details = event.get("details", {})
+    if not isinstance(details, dict):
+        return {**event, "details": shorten(details, limit)}
+    # The journal can hold backend configuration that was never in the model's catalog.
+    if event["type"] in ("tool.executing", "tool.added", "tool.updated"):
+        details = _without_tool_config(details)
+    elif event["type"] == "approval.requested" and isinstance(details.get("details"), dict):
+        details = {**details, "details": _without_tool_config(details["details"])}
+    view = shorten(details, limit)
+    for key in ("action", "call_id"):
+        if isinstance(details.get(key), str):
+            view[key] = details[key]
+    return {**event, "details": view}
+
+
+def _without_tool_config(details: JsonDict) -> JsonDict:
+    tool = details.get("tool")
+    if not isinstance(tool, dict):
+        return details
+    return {**details, "tool": {k: v for k, v in tool.items() if k != "config"}}
+
+
+def _compact_row(row: JsonDict, budget: int) -> JsonDict:
+    """Preserve the identity of even a single very large event or window."""
+    if "type" in row:
+        details = row["details"]
+        brief = {"omitted": True, "reason": "prompt_budget_chars"}
+        if isinstance(details, dict):
+            for key in ("call_id", "action", "path", "operation", "edge_id"):
+                if isinstance(details.get(key), str):
+                    brief[key] = shorten(details[key], 100)
+        return {**row, "details": brief}
+    compact = {k: row[k] for k in ("start", "end", "event_count", "first_call", "last_call")}
+    compact["details_omitted"] = True
+    for key in ("calls", "event_counts", "changes"):
+        candidate = {**compact, key: row[key]}
+        if prompt_size(json.dumps(candidate, ensure_ascii=False)) <= budget:
+            compact = candidate
+    return compact
+
+
+def _page(items, limit, budget, value_limit):
+    """Read in caller order. Never split a window or event across two pages."""
+    page = []
+    for item in islice(items, limit):
+        row = _event_view(item, value_limit) if "type" in item else item
+        size = prompt_size(json.dumps(row, ensure_ascii=False))
+        if size > budget:
+            if page:
+                break
+            # One unusually large object must not make the rest unreachable.
+            page.append(_compact_row(row, budget))
+            break
+        page.append(row)
+        budget -= size
+    return page
+
+
+def query_memory(task, arguments: JsonDict, settings: JsonDict, call_id: str) -> JsonDict:
+    """An exact half-open range in the journal as it stood before the first query."""
+    start, end = utc_time(arguments["start"]), utc_time(arguments["end"])
+    if start >= end:
+        raise ValueError("memory.query requires start < end.")
+    cursor = arguments.get("cursor", {})
+    offset = cursor.get("offset", 0)
+    through = cursor.get("through")
+    prefix = []
+    for event in task.events:
+        if event["id"] == call_id:
+            break
+        prefix.append(event)
+        if event["id"] == through:
+            break
+    if through and (not prefix or prefix[-1]["id"] != through):
+        raise ValueError("Unknown memory.query cursor for this task.")
+    timeline = Timeline(prefix, settings["passive_window_seconds"], start=start, end=end)
+    view = arguments.get("view", "events")
+    if view == "index":
+        rows = [summary for summary, _ in timeline.windows()]
+    else:
+        rows = [event for _, event in timeline.rows]
+    if offset > len(rows):
+        raise ValueError("memory.query cursor exceeds this time range.")
+    maximum = settings["prompt_max_events"]
+    limit = min(arguments.get("limit", maximum), maximum)
+    page = _page(
+        islice(rows, offset, None),
+        limit,
+        settings["prompt_budget_chars"],
+        settings["prompt_max_value_chars"],
+    )
+    following = None
+    if offset + len(page) < len(rows):
+        following = {
+            **arguments,
+            "cursor": {"through": prefix[-1]["id"], "offset": offset + len(page)},
+        }
+    return {
+        "start": start.isoformat(),
+        "end": end.isoformat(),
+        "view": view,
+        "total": len(rows),
+        view: page,
+        "next": following,
+    }
+
+
 def task_memory(
     task,
     *,
     max_events: int = DEFAULT_PROMPT_MAX_EVENTS,
     max_value_chars: int = DEFAULT_PROMPT_MAX_VALUE_CHARS,
     budget_chars: int = DEFAULT_PROMPT_BUDGET_CHARS,
+    window_seconds: int = DEFAULTS["passive_window_seconds"],
     events: Iterable[JsonDict] | None = None,
 ) -> JsonDict:
-    """Bounded, detached view of a task's memory for a model prompt.
-
-    The view holds the newest events (leaving out pure bookkeeping types) and
-    the newest current notes, each section limited to ``budget_chars`` after
-    strings are shortened to ``max_value_chars``. Pass ``events`` to choose a
-    specific subset of events instead. The full journal stays on the task;
-    the counts tell the model that the view may be partial.
-    """
+    """A bounded directory and latest window, or just the supplied checkpoint evidence."""
+    directory = {}
     if events is None:
-        events = [e for e in task.events if e["type"] not in PROMPT_HIDDEN_EVENT_TYPES]
-    window, _ = newest_within(
-        list(events),
-        max_items=max_events,
-        budget_chars=budget_chars,
-        max_value_chars=max_value_chars,
-    )
+        timeline = Timeline(task.events, window_seconds)
+        summaries = []
+        latest = []
+        for summary, latest in timeline.windows():
+            summaries.append(summary)
+        shown = _page(reversed(summaries), len(summaries), budget_chars, max_value_chars)
+        directory = {
+            "window_seconds": window_seconds,
+            "start": summaries[0]["start"] if summaries else None,
+            "end": summaries[-1]["end"] if summaries else None,
+            "expanded_start": summaries[-1]["start"] if summaries else None,
+            "index": shown[::-1],
+            "omitted_windows": len(summaries) - len(shown),
+            "undated_events": timeline.undated,
+        }
+        visible = (e for e in reversed(latest) if e["type"] not in PROMPT_HIDDEN_EVENT_TYPES)
+        window = _page(visible, max_events, budget_chars, max_value_chars)[::-1]
+    else:
+        window, _ = newest_within(
+            list(events),
+            max_items=max_events,
+            budget_chars=budget_chars,
+            max_value_chars=max_value_chars,
+            shorten_item=_event_view,
+        )
     notes = task.active_memory["current"]
     kept_notes, omitted_notes = newest_within(
         notes, max_items=len(notes), budget_chars=budget_chars, max_value_chars=max_value_chars
@@ -165,6 +290,7 @@ def task_memory(
         "status": task.status,
         "objective_memory": {
             "source": "events",
+            **directory,
             "total_events": len(task.events),
             "included_events": len(window),
             "omitted_events": len(task.events) - len(window),
@@ -183,5 +309,6 @@ def context_memory(context, events: Iterable[JsonDict] | None = None) -> JsonDic
         max_events=settings["prompt_max_events"],
         max_value_chars=settings["prompt_max_value_chars"],
         budget_chars=settings["prompt_budget_chars"],
+        window_seconds=settings["passive_window_seconds"],
         events=events,
     )

@@ -36,7 +36,7 @@ from workflow_joins import TaskPool
 from workflow_knowledge import KnowledgeStore
 from workflow_knowledge_tools import TOOL_PREFIX as KNOWLEDGE_TOOL_PREFIX
 from workflow_knowledge_tools import KnowledgeTools
-from workflow_logging import audit_execution, record_event, snapshot
+from workflow_logging import audit_execution, query_memory, record_event, snapshot
 from workflow_memory import drain_checkpoints, write_checkpoint
 from workflow_nodes import NodeContext, NodeResult
 from workflow_prompts import (
@@ -49,8 +49,10 @@ from workflow_prompts import (
 from workflow_react import ObserveHandler, ReActHandler, ReasonHandler
 from workflow_replay import ActionReplay
 from workflow_routing import select_edges, traversal_count
+from workflow_schema import validate_schema
 from workflow_settings import load_settings
 from workflow_start_conditions import StartConditionCheck
+from workflow_timeline import QUERY_TOOL, journal_result
 from workflow_timeouts import arm_timeout, check_timeout
 from workflow_tool_interfaces import MCPToolModule
 from workflow_tools import ToolDefinition, ToolModule, require_tool_human_check
@@ -58,7 +60,7 @@ from workflow_types import JsonDict, NodeHandler
 from workflow_utils import get_value, set_value
 
 NODE_RESULT_STATUSES = ("completed", "waiting", "failed")
-RESERVED_TOOL_NAMES = ("graph.create", HISTORY_TOOL)
+RESERVED_TOOL_NAMES = ("graph.create", HISTORY_TOOL, QUERY_TOOL)
 
 # Kinds of host code a model-generated graph may reference only when the host
 # registered it with ``generated_graphs=True``.
@@ -125,6 +127,9 @@ class WorkflowEngine:
         }
         self.mcp_servers: dict[str, MCPToolModule] = {}
         self.graph_tools = GraphTools(self)
+        self.memory_query = ToolDefinition.load(
+            Path(__file__).with_name("tools") / "memory_query.json"
+        )
         self.history_tools = HistoryTools()
         self.knowledge_tools = KnowledgeTools(self)
         self.knowledge: KnowledgeStore | None = None
@@ -423,8 +428,10 @@ class WorkflowEngine:
                 or tool.name in RESERVED_TOOL_NAMES
             ):
                 raise ValueError(
-                    "Local tool names cannot use reserved MCP, graph or knowledge tool names."
+                    "Local tools cannot use reserved MCP, graph, memory or knowledge names."
                 )
+        if len(context.task.events) > 1:  # beyond the initial task.created record
+            catalog.append(self.memory_query)
         depth = context.task.metadata.get("_graph_depth", 0)
         if context.node.allow_create_graph and depth < settings["graph_max_depth"]:
             catalog.append(self.graph_tools.get_tool("graph.create"))
@@ -494,7 +501,7 @@ class WorkflowEngine:
                     {
                         "action": action,
                         "arguments": snapshot(arguments),
-                        "result": snapshot(result),
+                        "result": snapshot(journal_result(action, result)),
                     },
                     execution,
                 )
@@ -547,7 +554,10 @@ class WorkflowEngine:
                 replay.depth -= 1
 
         record_event(
-            task, f"{kind}.completed", {"call_id": call_id, "result": snapshot(result)}, execution
+            task,
+            f"{kind}.completed",
+            {"call_id": call_id, "result": snapshot(journal_result(action, result))},
+            execution,
         )
         if replay is not None:
             replay.record(action, snapshot(arguments), result)
@@ -561,6 +571,8 @@ class WorkflowEngine:
         """Return (definition, backend, MCP server ID) for a ``tool:`` action."""
         name = action[len("tool:") :]
         module, server = self.tools, None
+        if name == QUERY_TOOL:
+            return self.memory_query, None, None
         if name == HISTORY_TOOL:
             module = self.history_tools
         elif name in RESERVED_TOOL_NAMES:
@@ -648,6 +660,9 @@ class WorkflowEngine:
             {"call_id": call_id, "action": action, "tool": tool.to_dict(), "arguments": arguments},
             context.execution,
         )
+        if tool is self.memory_query:
+            validate_schema(arguments, tool.input_schema, path="arguments")
+            return query_memory(context.task, arguments, context.settings, call_id)
         result = module.execute(context, tool, arguments)
         json.dumps(result, allow_nan=False)
         return result
@@ -684,7 +699,18 @@ class WorkflowEngine:
             execution.status = "waiting"
         else:
             for output_name, value in result.values.items():
-                set_value(task.data, node.outputs[output_name], value)
+                path = node.outputs[output_name]
+                try:
+                    previous = get_value(task.data, path)
+                except (KeyError, IndexError):
+                    change = "data.created"
+                else:
+                    # JSON distinguishes true and 1 even inside nested output objects.
+                    same = json.dumps(previous, sort_keys=True) == json.dumps(value, sort_keys=True)
+                    change = None if same else "data.updated"
+                set_value(task.data, path, value)
+                if change:
+                    record_event(task, change, {"path": path, "output": output_name}, execution)
             execution.output_data = copy.deepcopy(result.values)
             execution.status = "completed"
             execution.error = None

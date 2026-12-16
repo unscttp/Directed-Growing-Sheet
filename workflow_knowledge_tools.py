@@ -23,6 +23,7 @@ import json
 from workflow_knowledge import KnowledgeStore, render_page, split_key
 from workflow_logging import MEMORY_RULE, record_event, shorten, task_memory
 from workflow_model_retry import call_model
+from workflow_timeline import QUERY_ACTION
 from workflow_tools import ToolDefinition
 from workflow_types import JsonDict
 
@@ -32,7 +33,7 @@ TOOL_PREFIX = "knowledge."
 # it. Running any other action marks the task as having external sources.
 NEUTRAL_ACTION_PREFIXES = ("tool:knowledge.", "tool:text.", "tool:json.", "tool:csv.", "tool:decl.")
 NEUTRAL_ACTIONS = frozenset(
-    {"tool:hash.sha256", "tool:url.build", "tool:graph.create", "tool:tools.define"}
+    {"tool:hash.sha256", "tool:url.build", "tool:graph.create", "tool:tools.define", QUERY_ACTION}
 )
 EXECUTED_EVENT_TYPES = frozenset(
     {"tool.executing", "action.executing", "tool.replayed", "action.replayed"}
@@ -366,6 +367,7 @@ class KnowledgeTools:
                 max_events=settings["prompt_max_events"],
                 max_value_chars=limit,
                 budget_chars=settings["prompt_budget_chars"],
+                window_seconds=settings["passive_window_seconds"],
             ),
             "writable_scopes": scopes,
             "knowledge_index": self.store.index(scopes),

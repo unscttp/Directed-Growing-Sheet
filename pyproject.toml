@@ -57,6 +57,7 @@ py-modules = [
     "workflow_skills",
     "workflow_start_conditions",
     "workflow_timeouts",
+    "workflow_timeline",
     "workflow_tool_interfaces",
     "workflow_tool_safety",
     "workflow_tools",

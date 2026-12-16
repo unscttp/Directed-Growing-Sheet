@@ -796,13 +796,30 @@ host-declared names (`memory_checkpoints` on the node, then
 stays queued; no note is invented. A node summary moves the notes it replaces to
 `active_memory["archive"]`; `read_memory_archive(task, ...)` reads them.
 
-**What models see.** Prompts never contain the whole journal. They get a bounded
-view: the newest events (bookkeeping such as `llm.started` left out) and the
-newest current notes, each section within a character budget, with long strings
-cut short. The view reports how much was left out. The ReAct history is bounded
-the same way, and the memory writer receives only the evidence for its
-checkpoint. Limits are in [the settings file](#settings-reference); because every
-section has a budget, prompts stop growing however long the task runs.
+**What models see.** The engine derives `task_memory.objective_memory.index` from
+the task's original JSONL events. Each nonempty UTC window lists event counts,
+calls by action name, observed changes (such as file writes and output paths)
+and the first and last calls with their event IDs. A tool or action request
+counts once even if it fails. An empty call list has null first and last calls.
+`task_memory.events` expands the latest window, leaving out bookkeeping such
+as `llm.started`. The index, events, current notes and ReAct history each have a
+prompt budget. Checkpoint writers still receive their own evidence.
+
+The read-only `memory.query` tool accepts any time range within this task.
+For example, the following arguments span two default five-minute windows.
+
+```json
+{"start":"2026-12-16T10:02:00Z","end":"2026-12-16T10:08:00Z","view":"events","limit":20}
+```
+
+Include a time zone. The start is inclusive and the end exclusive. Use
+`"view":"index"` for summaries of just that range. If `omitted_windows` is
+positive, the directory's `start` and `end` still cover the full timeline.
+Pass the returned `next` object as the next call's arguments until it is null.
+Paging excludes later appends, including the query's own events. Both bundled
+allowances include `tool:memory.query`. Custom allowances must permit it too.
+Change `passive_window_seconds` in [the settings file](#settings-reference)
+to regroup existing events on the next decision.
 
 ## Long-term knowledge
 
@@ -1025,9 +1042,10 @@ again on every use. Omitted keys take the defaults; unknown keys are errors.
 | --- | --- | --- |
 | `react_rounds` | 5 | Checkpoint every N model decisions of one execution |
 | `token_limit` | 8192 | Checkpoint each time this many decision tokens are used (provider counts via `MeteredDecision`, otherwise estimated). This is a checkpoint interval, not a spending cap. |
-| `prompt_max_events` | 100 | Most recent journal events shown to a model |
+| `passive_window_seconds` | 300 | Duration of each UTC window in the passive memory index |
+| `prompt_max_events` | 100 | Maximum expanded events or rows per query page |
 | `prompt_max_value_chars` | 1000 | Longer strings in prompt memory and history are shortened |
-| `prompt_budget_chars` | 30000 | Character budget for each prompt section: events, notes, history (a Chinese, Japanese or Korean character counts four) |
+| `prompt_budget_chars` | 30000 | Character budget per index, expanded window, query page, notes or history section (a Chinese, Japanese or Korean character counts four) |
 | `react_full_steps` | 5 | Newest ReAct steps sent in full; older ones become an index (failed steps always in full) |
 | `react_index_fold` | 10 | Fold each complete block of this many archived steps into one index line (0: never) |
 | `prompt_knowledge_chars` | 6000 | Character budget for the knowledge index in a prompt |

@@ -2,6 +2,7 @@
   "id": "workspace-editor",
   "description": "Everything in safe-default, plus writing files and creating folders inside the workspace. Still no deleting, network access or new tools.",
   "actions": [
+    "tool:memory.query",
     "tool:fs.stat",
     "tool:fs.list_directory",
     "tool:fs.read_text",

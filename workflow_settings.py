@@ -18,7 +18,9 @@ DEFAULTS: JsonDict = {
     "react_rounds": 5,
     # ... and every time this many decision tokens have been used since the last one.
     "token_limit": 8192,
-    # Prompts include at most this many of the most recent objective events.
+    # Nonempty UTC windows in the passive-memory index. Raw JSONL stays in append order.
+    "passive_window_seconds": 300,
+    # Maximum expanded events in a prompt or rows on a memory.query page.
     "prompt_max_events": 100,
     # Longer strings inside prompt memory and history are cut to this many characters.
     "prompt_max_value_chars": 1000,

@@ -390,7 +390,7 @@ two, or `memory_writer=False` to write no active-memory notes for that node type
 (useful for short chat turns; objective checkpoints are still recorded). The framework makes no assumption about the model vendor or SDK.
 
 The decision prompt contains the node definition, the resolved allowance, the
-tools the node may see (`available_tools`, with input schemas, risk levels and
+two catalogs (`essential_tools` and `available_tools`, with schemas, risk levels and
 human-check flags), the hook list, the start condition, the inputs, pre-run
 data, join provenance, a bounded view of the task memory and the ReAct history.
 A custom `register` or `register_react` handler can build the same messages with
@@ -424,7 +424,8 @@ engine = WorkflowEngine(allowances)
 ```
 
 - A node without `allowance` (or with `null`) may use every registered action
-  and tool. An allowance with `"actions": []` allows nothing.
+  and tool. An allowance with `"actions": []` blocks all ordinary actions and tools.
+  Read-only `essential_tools` remain available.
 - Action names match exactly. Tools are named `tool:<name>`; MCP tools are
   `tool:mcp:<server>:<name>`.
 - Every tool has an application-assigned `risk_level`: `low` < `medium` <
@@ -789,37 +790,64 @@ source task, so do not sort merged journals by it alone.
 
 **Active memory** (`task.active_memory`) holds notes written by the model at
 checkpoints. Every note cites objective event IDs; when they disagree, the
-journal wins. Checkpoints are created at node start, after each tool call, at
+journal wins. Checkpoints are created at node start, after each ordinary tool call, at
 the round and token intervals from the settings, at node summaries and at
 host-declared names (`memory_checkpoints` on the node, then
 `context.checkpoint("name", details)`). Without a memory writer the checkpoint
 stays queued; no note is invented. A node summary moves the notes it replaces to
 `active_memory["archive"]`; `read_memory_archive(task, ...)` reads them.
 
-**What models see.** The engine derives `task_memory.objective_memory.index` from
-the task's original JSONL events. Each nonempty UTC window lists event counts,
-calls by action name, observed changes (such as file writes and output paths)
-and the first and last calls with their event IDs. A tool or action request
-counts once even if it fails. An empty call list has null first and last calls.
-`task_memory.events` expands the latest window, leaving out bookkeeping such
-as `llm.started`. The index, events, current notes and ReAct history each have a
-prompt budget. Checkpoint writers still receive their own evidence.
+**What models see.** The engine computes `task_memory.objective_memory.index`
+from JSONL events. Partitioning, summarization, folding and lookup make no
+model calls. The journal retains append order. The index uses event time.
 
-The read-only `memory.query` tool accepts any time range within this task.
-For example, the following arguments span two default five-minute windows.
+- UTC windows last at most five minutes by default. After 30 tool or action
+  requests the next request starts a new window. Failed requests count once.
+  Node starts, edge arrivals, joins, graph creation and host `phase.started`
+  events mark phase boundaries. A node starting just after arrival shares
+  the arrival window.
+- When an approval or human routing decision takes strictly more than half
+  the window duration, the request window shows the elapsed minutes under
+  `approval_waits`. The decision starts a new window. Idle periods produce
+  no empty windows.
+- Each entry gives event and call counts, the first and last calls with IDs,
+  observed changes, `failures` and `side_effects`. Effects include confirmed
+  writes, deletions, directory creation and non-GET HTTP requests sent.
+  `net_line_delta` sums changes to measurable UTF-8 files. Unreadable,
+  binary or oversized originals contribute to `unmeasured_edits`.
+- `pages_opened` counts confirmed browser opens and HTML page responses.
+  `downloads` includes HTTP attachments and host events `download.completed`,
+  `browser.downloaded` and `file.downloaded`. A local save has its own file event.
+  A navigator may return confirmed transfers in `"downloads":[{"name":"a.zip","bytes":80}]`.
+  `ObservedBrowser` records only the URL, name, path and byte count.
+- `task_memory.events` expands up to 30 recent visible events in the newest
+  window. It omits bookkeeping such as `llm.started`. By default every 10
+  closed windows form a second-level entry (`level: 2`). Set
+  `react_index_fold` to 0 to disable folding. The directory and expansion
+  each have a character budget. The directory's `start` and `end` still
+  cover the entire timeline when `omitted_windows` is positive.
+
+**Essential tools.** The read-only `essential_tools` catalog is separate from
+`available_tools`. The built-in `memory.query` reads only this task's records.
+The public build also offers `history.read` for this node's archived ReAct steps.
+Node and parent graph allowances do not filter essential tools. Local and
+MCP tools cannot join this catalog. The journal records reads without queuing
+a model-written tool note. Round, token and node checkpoints remain active.
+Custom adapters should read both catalogs. The bundled adapters handle this.
+
+Pass a group's `start`, `end` and `bounds` to `memory.query` with
+`"view":"index"` to expand its windows. The optional `bounds` field
+distinguishes events with identical timestamps. Use `"view":"events"` for operations in any time range.
+This example spans two default five-minute windows.
 
 ```json
 {"start":"2026-12-16T10:02:00Z","end":"2026-12-16T10:08:00Z","view":"events","limit":20}
 ```
 
-Include a time zone. The start is inclusive and the end exclusive. Use
-`"view":"index"` for summaries of just that range. If `omitted_windows` is
-positive, the directory's `start` and `end` still cover the full timeline.
-Pass the returned `next` object as the next call's arguments until it is null.
-Paging excludes later appends, including the query's own events. Both bundled
-allowances include `tool:memory.query`. Custom allowances must permit it too.
-Change `passive_window_seconds` in [the settings file](#settings-reference)
-to regroup existing events on the next decision.
+Include a time zone. The start is inclusive and the end exclusive. Pass the
+returned `next` object as the next call's arguments until it is null. Paging
+excludes later appends, including the query's own events.
+[Settings](#settings-reference) take effect on the next decision.
 
 ## Long-term knowledge
 
@@ -1042,12 +1070,15 @@ again on every use. Omitted keys take the defaults; unknown keys are errors.
 | --- | --- | --- |
 | `react_rounds` | 5 | Checkpoint every N model decisions of one execution |
 | `token_limit` | 8192 | Checkpoint each time this many decision tokens are used (provider counts via `MeteredDecision`, otherwise estimated). This is a checkpoint interval, not a spending cap. |
-| `passive_window_seconds` | 300 | Duration of each UTC window in the passive memory index |
+| `passive_window_seconds` | 300 | Maximum UTC window duration in seconds |
+| `passive_max_calls` | 30 | Requests per window before the next call starts a new one |
+| `passive_recent_events` | 30 | Visible events expanded in the latest window |
+| `passive_phase_events` | See JSON | Event names marking phase starts. An empty array disables phase cuts |
 | `prompt_max_events` | 100 | Maximum expanded events or rows per query page |
 | `prompt_max_value_chars` | 1000 | Longer strings in prompt memory and history are shortened |
 | `prompt_budget_chars` | 30000 | Character budget per index, expanded window, query page, notes or history section (a Chinese, Japanese or Korean character counts four) |
 | `react_full_steps` | 5 | Newest ReAct steps sent in full; older ones become an index (failed steps always in full) |
-| `react_index_fold` | 10 | Fold each complete block of this many archived steps into one index line (0: never) |
+| `react_index_fold` | 10 | Archived ReAct steps or closed passive windows per group. Zero disables folding |
 | `prompt_knowledge_chars` | 6000 | Character budget for the knowledge index in a prompt |
 | `knowledge_human_review` | true | Every knowledge proposal waits for a person; `false` auto-applies proposals from tasks without outside content |
 | `knowledge_consolidate_on_finish` | true | Ask the knowledge writer for lessons when a task completes or fails |

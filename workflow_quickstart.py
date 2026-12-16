@@ -232,14 +232,19 @@ def _recorded_name(name: str, state: JsonDict) -> str:
     return _function_name(name)  # also the wire name used by older snapshots
 
 
+def _offered_tools(payload: JsonDict) -> list:
+    """Combine the two catalogs only for the provider's single function namespace."""
+    return [*(payload.get("available_tools") or []), *(payload.get("essential_tools") or [])]
+
+
 class _ToolNames:
     """Per-request mapping between workflow tool IDs and provider function names."""
 
     def __init__(self, payload: JsonDict):
-        offered = [tool["name"] for tool in payload.get("available_tools") or []]
+        offered = [tool["name"] for tool in _offered_tools(payload)]
         preferred = {name: _function_name(name) for name in offered}
         if len(preferred) != len(offered):
-            raise ValueError("Duplicate tool name in available_tools.")
+            raise ValueError("Duplicate tool name in the model tool catalogs.")
 
         owners: dict[str, str | None] = {}
         for step in payload.get("history") or []:
@@ -294,13 +299,15 @@ def _system_text(messages: list[JsonDict], payload: JsonDict) -> str:
 def _request_text(payload: JsonDict, names: _ToolNames) -> str:
     # History is replayed as native API messages, including any opaque provider state.
     context = {key: value for key, value in payload.items() if key != "history"}
-    if "available_tools" in context:
+    for catalog in ("available_tools", "essential_tools"):
+        if catalog not in context:
+            continue
         # The API receives descriptions and schemas in its native tool declarations.
-        context["available_tools"] = []
-        for tool in payload["available_tools"]:
+        context[catalog] = []
+        for tool in payload[catalog]:
             metadata = {k: v for k, v in tool.items() if k not in {"description", "input_schema"}}
             metadata["function_name"] = names.by_tool[tool["name"]]
-            context["available_tools"].append(metadata)
+            context[catalog].append(metadata)
     return json.dumps(context, ensure_ascii=False, allow_nan=False)
 
 
@@ -433,7 +440,7 @@ def openai_compatible(
         if names.offered:
             body["tools"] = [
                 _function(tool, names.by_tool[tool["name"]], gemini)
-                for tool in payload["available_tools"]
+                for tool in _offered_tools(payload)
             ]
         if temperature is not None:
             body["temperature"] = temperature
@@ -512,7 +519,7 @@ def openai_responses(
         payload = json.loads(messages[-1]["content"])
         if payload.get("request_type"):
             raise ValueError(f"Unsupported request type {payload['request_type']!r}.")
-        tools = payload.get("available_tools") or []
+        tools = _offered_tools(payload)
         names = _ToolNames(payload)
         body: JsonDict = {
             "model": model,

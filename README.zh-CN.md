@@ -324,7 +324,7 @@ engine.register_llm("agent", decide, memory_writer=None, branch_selector=None)
 `memory_writer=False` 则该节点类型不写主动记忆笔记（适合简短的对话轮次；客观检查点仍会记录）。
 框架不依赖任何特定的模型厂商或 SDK。
 
-决策提示词包含：节点定义、解析后的 allowance、节点可见的工具（`available_tools`，含参数格式、
+决策提示词包含：节点定义、解析后的 allowance、两个工具列表（`essential_tools` 和 `available_tools`，含参数格式、
 风险等级和人工审批标记）、hook 列表、启动条件、输入、前置数据、汇合来源、受限大小的任务记忆视图
 以及 ReAct 历史。自定义的 `register` 或 `register_react` 处理函数可以用
 `context.prompt_messages(history)` 生成同样的消息，再自行发送给模型。
@@ -351,7 +351,7 @@ engine = WorkflowEngine(allowances)
 ```
 
 - 节点没有设置 `allowance`（或设为 `null`）时，可以使用所有已注册的动作和工具。
-  `"actions": []` 表示什么都不允许。
+  `"actions": []` 禁止普通动作和工具，仍保留只读的 `essential_tools`。
 - 动作名精确匹配。工具的动作名是 `tool:<名称>`；MCP 工具是 `tool:mcp:<server>:<名称>`。
 - 每个工具都有由应用指定的 `risk_level`：`low` < `medium` < `high` < `critical`。
   只有动作名在列表中**并且**风险不高于 `max_tool_risk`（省略时不设上限）时，工具才被允许。
@@ -652,32 +652,53 @@ Python 的调用栈无法保存。普通处理函数或 hook 因等待人工决�
 `sequence` 只在各自的来源任务内有效，不要只按它对合并后的日志排序。
 
 **主动记忆**（`task.active_memory`）保存模型在检查点写下的笔记。每条笔记都引用客观事件 ID；
-两者冲突时以日志为准。检查点在以下时机产生：节点开始、每次工具调用之后、设置文件中的轮数和
+两者冲突时以日志为准。检查点在以下时机产生：节点开始、每次普通工具调用之后、设置文件中的轮数和
 token 间隔、节点总结，以及宿主声明的名称（先在节点的 `memory_checkpoints` 中声明，再调用
 `context.checkpoint("name", details)`）。没有记忆写入器时，检查点会排队等待，不会凭空生成笔记。
 节点总结会把被替代的笔记移入 `active_memory["archive"]`，可用 `read_memory_archive(task, ...)` 读取。
 
 **模型能看到什么**
 
-引擎从任务的原始 JSONL 事件生成被动记忆目录 `task_memory.objective_memory.index`。
-每个有记录的 UTC 时间块都列出各类事件的次数、按名称统计的调用次数、系统观察到的变化
-（如写入的文件和更新的数据路径），以及首次和末次调用及其事件 ID。工具或动作每发起一次请求计一次，
-失败也计入。没有调用时，首末调用均为 `null`。`task_memory.events` 默认展开最近一块，
-省略 `llm.started` 等内部事件。目录、展开的事件、当前笔记、ReAct 历史各有字符预算。
-检查点的记忆写入器仍接收该检查点对应的证据。
+引擎只用程序读取任务的 JSONL 事件，生成被动记忆目录 `task_memory.objective_memory.index`。
+分块、统计、折叠、回查都无需模型。原始事件保留追加顺序，目录按事件时间排序。
 
-模型可以用只读工具 `memory.query` 查询本任务的任意时段。下面的参数跨越两个默认的五分钟时间块。
+- 默认按 UTC 每 5 分钟分块。已经发起 30 次调用后，下一次请求另开一块。
+  每次工具或动作请求计一次，失败也计入。进入节点、进入边、合流、创建子图和宿主记录
+  `phase.started` 时也会分块。相邻的进入边和启动目标节点属于同一阶段。
+- 审批或人工选路的等待时间严格超过块长的一半时，原块的 `approval_waits` 会注明
+  “等待审批 8 分钟”等信息。作出决定时打开新块。没有事件的时段不会生成空块。
+- 各块列出事件次数、按名称统计的调用次数、首末调用及 ID、系统观察到的变化。
+  `failures` 列出失败事件，`side_effects` 列出确认的文件写入、删除、建目录和已发送的非 GET 请求。
+  写入和删除以可读取的 UTF-8 文本计算净行数变化。超出读取上限或无法测量的文件计入
+  `unmeasured_edits`，`net_line_delta` 只合计可测部分。
+- `pages_opened` 统计浏览器确认打开的页面和 HTTP 返回的 HTML 页面。
+  `downloads` 记录收到的 HTTP 附件和宿主报告的下载（`download.completed`、
+  `browser.downloaded`、`file.downloaded`）。收到附件和保存到磁盘分别记录。
+  浏览器适配器在导航结果中返回 `"downloads":[{"name":"a.zip","bytes":80}]` 时，
+  `ObservedBrowser` 自动记录已确认的下载，只保留网址、名称、路径和字节数。
+- `task_memory.events` 默认展开最新一块的最后 30 条可见事件，省略 `llm.started` 等内部事件。
+  每满 10 个已关闭的块，目录就将它们合成一个二级条目（`level: 2`）。设置
+  `react_index_fold` 为 0 可停用折叠。目录和展开区各有字符预算，`omitted_windows`
+  表示预算省略的块数。目录中的 `start` 和 `end` 始终覆盖完整时段。
+
+**必要工具箱**
+
+`essential_tools` 与普通的 `available_tools` 分开。只读的 `memory.query` 只能查询当前任务。
+公开版还在当前节点有已归档的 ReAct 步骤时提供 `history.read`。
+节点和父图的 allowance 不过滤这些系统工具。本地工具和 MCP 不能注册为系统工具。
+系统查询仍记入客观日志，不触发工具调用专用的主动记忆写入。正常的轮数、token 和节点检查点照常工作。
+自定义模型适配器需同时读取两个工具列表，内置适配器会自动处理。
+
+将二级条目的 `start`、`end` 和 `bounds` 传给 `memory.query`，设置 `view` 为 `index` 即可展开到原始分块。
+当多个块的事件时间戳相同时，可选的 `bounds` 通过首末事件 ID 确定精确范围。
+设置为 `events` 可查看任意时段内的操作。下面的查询跨越两个默认时间块。
 
 ```json
 {"start":"2026-12-16T10:02:00Z","end":"2026-12-16T10:08:00Z","view":"events","limit":20}
 ```
 
-时间必须带时区，包含起点，不含终点。把 `view` 改成 `index` 可查看该时段的摘要。
-即使目录因预算省略旧时间块（`omitted_windows` 大于零），目录的 `start` 和 `end` 仍覆盖全部时段。
-将返回的 `next` 原样作为下一次查询的参数，直到它为 `null`。翻页时范围固定在首次查询前，
-查询本身和之后新增的事件都不会混入。两套预设 allowance 已包含 `tool:memory.query`，
-自定义 allowance 也需要允许该动作。在[设置项](#设置项)中调整 `passive_window_seconds` 后，
-下一轮决策时会按新宽度重新分块，原始日志保持不变。
+时间必须带时区，包含起点，不含终点。将返回的 `next` 原样作为下一次查询的参数，直到它为 `null`。
+翻页范围固定在首次查询前，后续新增的日志不会混入。修改[设置项](#设置项)后下一轮决策生效。
 
 ## 长期知识
 
@@ -853,12 +874,15 @@ skill 可以保留运行时用过的图，下次运行时就可以从一个已�
 | --- | --- | --- |
 | `react_rounds` | 5 | 同一 execution 每做 N 次模型决策产生一个检查点 |
 | `token_limit` | 8192 | 每累计使用这么多决策 token 产生一个检查点（通过 `MeteredDecision` 使用模型服务的计数，否则估算）。这是检查点间隔，不是费用上限。 |
-| `passive_window_seconds` | 300 | 被动记忆目录中每个 UTC 时间块的秒数 |
+| `passive_window_seconds` | 300 | UTC 时间块上限，单位为秒 |
+| `passive_max_calls` | 30 | 块内调用次数上限，再次请求时另开一块 |
+| `passive_recent_events` | 30 | 最新一块默认展开的可见事件数上限 |
+| `passive_phase_events` | 见 JSON | 触发分块的阶段事件名列表，空列表关闭阶段分块 |
 | `prompt_max_events` | 100 | 默认展开的事件数上限，同时限制单次查询的返回条数 |
 | `prompt_max_value_chars` | 1000 | 提示词中记忆和历史里的长字符串会被截短到此长度 |
 | `prompt_budget_chars` | 30000 | 目录、展开的事件、查询单页、笔记、历史各自的字符预算（中文、日文、韩文字符按四个计） |
 | `react_full_steps` | 5 | 完整发送的最新 ReAct 步数；更早的步骤变成索引（失败的步骤始终完整保留） |
-| `react_index_fold` | 10 | 每满这么多已归档步骤，折叠为一行索引（0：不折叠） |
+| `react_index_fold` | 10 | 每组归档的 ReAct 步数或已关闭的被动记忆块数，0 表示不折叠 |
 | `prompt_knowledge_chars` | 6000 | 提示词中知识索引的字符预算 |
 | `knowledge_human_review` | true | 所有知识提案都需人工审核；设为 `false` 时，未使用外部内容的任务提出的提案自动生效 |
 | `knowledge_consolidate_on_finish` | true | 任务完成或失败时，向知识写入器询问值得保留的经验 |

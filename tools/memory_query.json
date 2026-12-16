@@ -1,7 +1,7 @@
 {
   "name": "memory.query",
   "risk_level": "low",
-  "description": "Read this task's objective journal, including earlier nodes. Supply any ISO 8601 time range with explicit time zones. Start is inclusive, end is exclusive. Use view=index for summaries or view=events for operations. Pass the returned next object as the next call's arguments until next is null.",
+  "description": "Read this task's objective journal, including earlier nodes. Supply any ISO 8601 time range with explicit time zones. Start is inclusive, end is exclusive. Use view=index to expand folded periods into individual windows or view=events for operations. Copy bounds from a directory entry for an exact match even when timestamps tie. Pass the returned next object as the next call's arguments until next is null.",
   "input_schema": {
     "type": "object",
     "properties": {
@@ -9,6 +9,15 @@
       "end": {"type": "string", "format": "date-time"},
       "view": {"type": "string", "enum": ["events", "index"], "default": "events"},
       "limit": {"type": "integer", "minimum": 1},
+      "bounds": {
+        "type": "object",
+        "properties": {
+          "first": {"type": "string", "minLength": 1},
+          "last": {"type": "string", "minLength": 1}
+        },
+        "required": ["first", "last"],
+        "additionalProperties": false
+      },
       "cursor": {
         "type": "object",
         "properties": {

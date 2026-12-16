@@ -111,13 +111,21 @@ class LoggingTests(unittest.TestCase):
 
         def llm(messages):
             prompts.append(json.loads(messages[1]["content"]))
+            if len(prompts) == 1:
+                directory = prompts[0]["task_memory"]["objective_memory"]
+                return ReActAction(
+                    "tool:memory.query", {"start": directory["start"], "end": directory["end"]}
+                )
             return NodeResult()
 
         self.engine.register_llm(
             "reader", llm, memory_writer=lambda messages: "Observed checkpoint"
         )
         self.engine.run_execution(self.workflow, self.task, self.task.executions[-1])
-        events = prompts[0]["task_memory"]["events"]
+        latest = prompts[0]["task_memory"]["events"]
+        self.assertNotIn("tool.completed", {e["type"] for e in latest})
+        self.assertNotIn("llm.started", {e["type"] for e in latest})
+        events = prompts[1]["history"][-1]["observation"]["events"]
         self.assertTrue(
             any(
                 e["type"] == "tool.completed"
@@ -126,8 +134,8 @@ class LoggingTests(unittest.TestCase):
             )
         )
         self.assertTrue(any(e["type"] == "edge.entered" for e in events))
-        # Bookkeeping such as llm.started stays in the journal but not in prompts.
-        self.assertNotIn("llm.started", {e["type"] for e in events})
+        # The full log, including bookkeeping, is available by explicit request.
+        self.assertIn("llm.started", {e["type"] for e in events})
         self.assertIn("llm.started", self.types())
         events.clear()
         self.assertTrue(self.task.events)
@@ -196,10 +204,11 @@ class LoggingTests(unittest.TestCase):
         owner, execution = next(
             (t, e) for t, e in self.engine.task_pool.ready() if e.node_id == "join"
         )
-        memory = self.engine.build_context(self.workflow, owner, execution).prompt_context[
-            "task_memory"
-        ]
-        completed = [e for e in memory["events"] if e["type"] == "tool.completed"]
+        ctx = self.engine.build_context(self.workflow, owner, execution)
+        directory = ctx.prompt_context["task_memory"]["objective_memory"]
+        self.assertEqual(sum(w["calls"].get("tool:echo", 0) for w in directory["index"]), 2)
+        page = ctx.use_tool("memory.query", {"start": directory["start"], "end": directory["end"]})
+        completed = [e for e in page["events"] if e["type"] == "tool.completed"]
         self.assertEqual({e["task_id"] for e in completed}, {t.id for t in sources})
         self.assertEqual(len({e["id"] for e in owner.events}), len(owner.events))
 

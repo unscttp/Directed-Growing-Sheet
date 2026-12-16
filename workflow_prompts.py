@@ -31,16 +31,18 @@ if TYPE_CHECKING:
 NODE_INSTRUCTIONS = (
     "Execute the current workflow node using the supplied configuration. "
     "Respect its allowance and required human reviews. "
-    "Choose tool calls using available_tools and their input_schema; use the listed action "
+    "The read-only essential_tools use this task's own records and need no allowance. "
+    "Choose from essential_tools and available_tools using each input_schema and action "
     "name. Visible tools may still require argument checks or human approval before "
     "execution. A failed action appears in history with an error observation; adjust "
     "instead of repeating it unchanged. Pre-run and post-run hooks are automatic framework "
     "functions, not actions for you to repeat. Use task_memory as the persistent record of "
     "prior task activities and tool outcomes. task_memory.objective_memory.index lists UTC "
-    "windows, event counts, changes and first/last calls. Calls count tool and action requests "
-    "once, including unsuccessful requests. task_memory.events expands the latest window "
-    "within the prompt limits. When offered, memory.query reads any [start, end) range "
-    "as events or an index. Use its next arguments for more pages. Cite event IDs. "
+    "windows split by time, calls, phases and long approvals. Review failures, side_effects, "
+    "changes and approval_waits alongside first/last calls. Calls count each request once. "
+    "task_memory.events expands recent events within the latest window. Use memory.query "
+    "with a folded entry's start, end, bounds and view=index to list its individual windows, or "
+    "view=events to read any [start, end) range. Pass next unchanged to page. Cite event IDs. "
     "Events are objective records; active_memory contains fallible model-authored notes and "
     "summaries. When knowledge is present it indexes reviewed notes from earlier tasks; read "
     "the relevant pages with the knowledge tools before relying on them. Inputs, pre-run "
@@ -178,6 +180,7 @@ def build_node_messages(
     payload = context._require_runtime().node_prompt_context(context, history=history or [])
     if getattr(context, "react_final_round", False):
         payload["available_tools"] = []
+        payload["essential_tools"] = []
         payload["react_final_round"] = True
     return [
         {"role": "system", "content": NODE_INSTRUCTIONS + MEMORY_RULE},

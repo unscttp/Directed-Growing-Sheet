@@ -2,6 +2,15 @@
   "react_rounds": 5,
   "token_limit": 8192,
   "passive_window_seconds": 300,
+  "passive_max_calls": 30,
+  "passive_recent_events": 30,
+  "passive_phase_events": [
+    "node.started",
+    "edge.entered",
+    "join.released",
+    "graph.created",
+    "phase.started"
+  ],
   "prompt_max_events": 100,
   "prompt_max_value_chars": 1000,
   "prompt_budget_chars": 30000,

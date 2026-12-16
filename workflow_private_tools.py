@@ -288,10 +288,18 @@ class BuiltinPrivateToolModule(PrivateToolModule):
             ):
                 raise PermissionError("This call requires engine-dispatched human authorization.")
         if tool.name.startswith("fs."):
+            activity = {"operation": tool.name}
+            if tool.name in {"fs.write_text", "fs.delete_file"}:
+                before = self._line_count(path)
+                after = 0
+                if tool.name == "fs.write_text":
+                    after = len(arguments["content"].splitlines())
+                if before is not None:
+                    activity["line_delta"] = after - before
             result = self._execute_file(tool, arguments, path)
-            context.record_activity(
-                "file.accessed", {"operation": tool.name, "path": result["path"]}
-            )
+            if "bytes_written" in result:
+                activity["bytes_written"] = result["bytes_written"]
+            context.record_activity("file.accessed", {**activity, "path": result["path"]})
         elif tool.name.startswith("decl."):
             with self._template_lock:
                 result = self._declarative.execute(context, tool, arguments)
@@ -307,6 +315,19 @@ class BuiltinPrivateToolModule(PrivateToolModule):
                 tool.name, arguments, self._limits["max_entries"], self._limits["max_read_bytes"]
             )
         return result
+
+    def _line_count(self, path: Path) -> int | None:
+        """Never block an approved write or infer a delta from a partial/binary file."""
+        try:
+            if not path.exists():
+                return 0
+            if path.is_file() and path.stat().st_size <= self._limits["max_read_bytes"]:
+                text = self._read_text(path)
+                if chr(0) not in text:
+                    return len(text.splitlines())
+        except (OSError, ValueError):
+            pass
+        return None
 
     def _execute_file(self, tool, arguments, path):
         relative = path.relative_to(self.workspace_root).as_posix()

@@ -47,6 +47,25 @@ class ResponseTests(unittest.TestCase):
             self.sent = connection.return_value.request.call_args.kwargs["headers"]
         return result
 
+    def test_audit_http_effects_attachments_and_html_without_credentials(self):
+        self.fetch(PAGE.encode("utf-8"), [("Content-Type", "text/html")])
+        self.assertTrue(self.events[-1]["page"])
+        self.fetch(
+            b"data",
+            [("Content-Disposition", 'attachment; filename="report.csv"'),
+             ("Content-Type", "text/csv")],
+            method="POST",
+        )
+        sent, received = self.events[-2:]
+        self.assertEqual(sent, {"method": "POST", "url": "https://site.example/page"})
+        self.assertEqual(received["name"], "report.csv")
+        self.assertTrue(received["attachment"])
+        self.assertFalse(received["page"])
+        self.assertNotIn("secret", str(self.events))
+        with self.assertRaises(ValueError):
+            self.fetch(b"bad", [("Content-Encoding", "gzip")], method="DELETE")
+        self.assertEqual(self.events[-1]["method"], "DELETE")
+
     def test_declared_and_meta_charsets(self):
         result = self.fetch(PAGE.encode("gbk"), [("Content-Type", "text/html; charset=GBK")])
         self.assertEqual(result["encoding"], "gbk")

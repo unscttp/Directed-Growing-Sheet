@@ -20,7 +20,13 @@ DEFAULTS: JsonDict = {
     "token_limit": 8192,
     # Nonempty UTC windows in the passive-memory index. Raw JSONL stays in append order.
     "passive_window_seconds": 300,
-    # Maximum expanded events in a prompt or rows on a memory.query page.
+    # Cut before the next request after this many calls. Keep a separate raw tail limit.
+    "passive_max_calls": 30,
+    "passive_recent_events": 30,
+    "passive_phase_events": [
+        "node.started", "edge.entered", "join.released", "graph.created", "phase.started"
+    ],
+    # Also caps checkpoint evidence and the number of rows on a memory.query page.
     "prompt_max_events": 100,
     # Longer strings inside prompt memory and history are cut to this many characters.
     "prompt_max_value_chars": 1000,
@@ -71,7 +77,13 @@ def load_settings(
         raise ValueError(f"Unknown global settings: {sorted(unknown)}")
     settings = {**DEFAULTS, **raw}
     for name, value in settings.items():
-        if isinstance(DEFAULTS[name], bool):
+        if name == "passive_phase_events":
+            if not isinstance(value, list) or not all(
+                isinstance(event, str) and event.strip() for event in value
+            ):
+                raise ValueError("passive_phase_events must be a list of nonempty event names.")
+            settings[name] = list(value)
+        elif isinstance(DEFAULTS[name], bool):
             if type(value) is not bool:
                 raise ValueError(f"{name} must be a Boolean.")
         elif type(value) is not int or value < _MINIMUM.get(name, 1):

@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from itertools import islice
 from typing import Any
 
+from workflow_passive_summary import fold_windows
 from workflow_settings import DEFAULTS
 from workflow_timeline import Timeline, utc_time
 from workflow_types import JsonDict
@@ -169,9 +170,21 @@ def _compact_row(row: JsonDict, budget: int) -> JsonDict:
                 if isinstance(details.get(key), str):
                     brief[key] = shorten(details[key], 100)
         return {**row, "details": brief}
-    compact = {k: row[k] for k in ("start", "end", "event_count", "first_call", "last_call")}
+    required = ("start", "end", "bounds", "event_count", "first_call", "last_call")
+    compact = {k: row[k] for k in required}
     compact["details_omitted"] = True
-    for key in ("calls", "event_counts", "changes"):
+    for key in ("level", "window_count", "boundary", "failure_count", "side_effect_count",
+                "download_count", "pages_opened", "net_line_delta", "unmeasured_edits"):
+        if key in row:
+            compact[key] = row[key]
+    for field, label in (("failures", "failure_count"), ("side_effects", "side_effect_count"),
+                         ("downloads", "download_count"), ("approval_waits", "wait_count")):
+        if row.get(field):
+            compact[label] = len(row[field])
+    for key in ("approval_waits", "failures", "side_effects", "calls", "changes",
+                "downloads", "event_counts"):
+        if not row.get(key):
+            continue
         candidate = {**compact, key: row[key]}
         if prompt_size(json.dumps(candidate, ensure_ascii=False)) <= budget:
             compact = candidate
@@ -212,7 +225,11 @@ def query_memory(task, arguments: JsonDict, settings: JsonDict, call_id: str) ->
             break
     if through and (not prefix or prefix[-1]["id"] != through):
         raise ValueError("Unknown memory.query cursor for this task.")
-    timeline = Timeline(prefix, settings["passive_window_seconds"], start=start, end=end)
+    timeline = Timeline(
+        prefix, settings["passive_window_seconds"],
+        max_calls=settings["passive_max_calls"], phase_events=settings["passive_phase_events"],
+        start=start, end=end, bounds=arguments.get("bounds"),
+    )
     view = arguments.get("view", "events")
     if view == "index":
         rows = [summary for summary, _ in timeline.windows()]
@@ -251,28 +268,38 @@ def task_memory(
     max_value_chars: int = DEFAULT_PROMPT_MAX_VALUE_CHARS,
     budget_chars: int = DEFAULT_PROMPT_BUDGET_CHARS,
     window_seconds: int = DEFAULTS["passive_window_seconds"],
+    max_calls: int = DEFAULTS["passive_max_calls"],
+    phase_events: Iterable[str] | None = None,
+    recent_events: int = DEFAULTS["passive_recent_events"],
+    index_fold: int = DEFAULTS["react_index_fold"],
     events: Iterable[JsonDict] | None = None,
 ) -> JsonDict:
     """A bounded directory and latest window, or just the supplied checkpoint evidence."""
     directory = {}
     if events is None:
-        timeline = Timeline(task.events, window_seconds)
+        timeline = Timeline(
+            task.events, window_seconds, max_calls=max_calls, phase_events=phase_events
+        )
         summaries = []
         latest = []
         for summary, latest in timeline.windows():
             summaries.append(summary)
-        shown = _page(reversed(summaries), len(summaries), budget_chars, max_value_chars)
+        index = fold_windows(summaries, index_fold)
+        shown = _page(reversed(index), len(index), budget_chars, max_value_chars)
         directory = {
             "window_seconds": window_seconds,
+            "max_calls": max_calls,
+            "recent_limit": min(max_events, recent_events),
+            "window_count": len(summaries),
             "start": summaries[0]["start"] if summaries else None,
             "end": summaries[-1]["end"] if summaries else None,
             "expanded_start": summaries[-1]["start"] if summaries else None,
             "index": shown[::-1],
-            "omitted_windows": len(summaries) - len(shown),
+            "omitted_windows": len(summaries) - sum(w.get("window_count", 1) for w in shown),
             "undated_events": timeline.undated,
         }
         visible = (e for e in reversed(latest) if e["type"] not in PROMPT_HIDDEN_EVENT_TYPES)
-        window = _page(visible, max_events, budget_chars, max_value_chars)[::-1]
+        window = _page(visible, min(max_events, recent_events), budget_chars, max_value_chars)[::-1]
     else:
         window, _ = newest_within(
             list(events),
@@ -301,6 +328,17 @@ def task_memory(
     }
 
 
+def timeline_settings(settings: JsonDict) -> JsonDict:
+    """Use the same passive view for every prompt that includes task memory."""
+    return {
+        "window_seconds": settings["passive_window_seconds"],
+        "max_calls": settings["passive_max_calls"],
+        "phase_events": settings["passive_phase_events"],
+        "recent_events": settings["passive_recent_events"],
+        "index_fold": settings["react_index_fold"],
+    }
+
+
 def context_memory(context, events: Iterable[JsonDict] | None = None) -> JsonDict:
     """``task_memory`` using the limits from the context's current settings."""
     settings = context.settings
@@ -309,6 +347,6 @@ def context_memory(context, events: Iterable[JsonDict] | None = None) -> JsonDic
         max_events=settings["prompt_max_events"],
         max_value_chars=settings["prompt_max_value_chars"],
         budget_chars=settings["prompt_budget_chars"],
-        window_seconds=settings["passive_window_seconds"],
         events=events,
+        **timeline_settings(settings),
     )

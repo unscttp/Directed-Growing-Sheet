@@ -286,7 +286,7 @@ def record_page_opened(context, url: str, *, title: str = "", status=None) -> st
 
 
 class ObservedBrowser:
-    """Wrap a host navigator that returns the actual url/title/status after opening."""
+    """Observe navigation and optional confirmed downloads returned by a host navigator."""
 
     def __init__(self, navigate) -> None:
         self.navigate = navigate
@@ -300,6 +300,20 @@ class ObservedBrowser:
             record_page_opened(
                 context, result["url"], title=result.get("title", ""), status=result.get("status")
             )
+            downloads = result.get("downloads")
+            if isinstance(downloads, list):
+                for transfer in downloads:
+                    if not isinstance(transfer, dict):
+                        continue
+                    details = {
+                        k: transfer[k] for k in ("url", "name", "path")
+                        if isinstance(transfer.get(k), str) and transfer[k]
+                    }
+                    if not details:
+                        continue
+                    if type(transfer.get("bytes")) is int and transfer["bytes"] >= 0:
+                        details["bytes"] = transfer["bytes"]
+                    record_event(context.task, "browser.downloaded", details, context.execution)
         except Exception as exc:
             record_event(
                 context.task,

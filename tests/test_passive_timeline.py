@@ -9,6 +9,7 @@ from workflow_core import (
     AllowanceSet,
     NodeDefinition,
     NodeResult,
+    ObservedBrowser,
     ReActAction,
     Task,
     WorkflowDefinition,
@@ -119,7 +120,7 @@ class PassiveTimelineTests(unittest.TestCase):
         self.assertEqual(seen, expected)
         self.assertEqual(len([e for e in self.task.events if e["type"] == "tool.completed"]), 3)
 
-    def test_query_is_available_to_the_model_and_subject_to_allowances(self):
+    def test_query_is_separate_from_node_and_parent_allowances(self):
         self.add("2025-01-01T10:01:00Z", "application.fact", text="prior evidence")
         with tempfile.TemporaryDirectory() as folder:
             self.engine = create_engine(folder)
@@ -142,13 +143,19 @@ class PassiveTimelineTests(unittest.TestCase):
             result = self.engine.run_execution(self.workflow, self.task, self.task.executions[0])
             self.assertEqual(result.status, "completed", result.error)
             self.assertEqual(self.task.data["decision"], self.task.events[1]["id"])
-            self.assertIn("memory.query", [t["name"] for t in prompts[0]["available_tools"]])
+            self.assertNotIn("memory.query", [t["name"] for t in prompts[0]["available_tools"]])
+            self.assertEqual([t["name"] for t in prompts[0]["essential_tools"]], ["memory.query"])
             self.assertNotIn("prior evidence", json.dumps(prompts[0]))
             self.node.allowance = "none"
             self.engine.allowances.register(AllowanceSet("none", []))
-            self.assertEqual(self.context().prompt_context["available_tools"], [])
+            self.engine.graph_permission_ceilings = [(self.context(), None)]
+            self.engine.allowance_check = lambda *args: self.fail("Unexpected policy call")
+            ctx = self.context()
+            self.assertEqual(ctx.prompt_context["available_tools"], [])
+            self.assertEqual(ctx.prompt_context["essential_tools"][0]["name"], "memory.query")
+            self.assertEqual(ctx.use_tool("memory.query", {"start": START, "end": END})["total"], 2)
             with self.assertRaises(PermissionError):
-                self.context().use_tool("memory.query", {"start": START, "end": END})
+                ctx.use_tool("fs.read_text", {"path": "a.txt"})
 
     def test_window_setting_budget_and_checkpoint_scope(self):
         first = self.task.events[0]
@@ -192,3 +199,167 @@ class PassiveTimelineTests(unittest.TestCase):
         ):
             with self.subTest(extra=extra), self.assertRaises(ValueError):
                 self.context().use_tool("memory.query", {"start": START, "end": END, **extra})
+
+    def test_call_and_phase_cuts_are_stable_under_range_queries(self):
+        self.engine.setting_overrides.update(
+            passive_max_calls=2, passive_phase_events=["custom.phase"], react_index_fold=0
+        )
+        first = self.add("2025-01-01T10:00:01Z", "tool.requested", action="tool:one")
+        self.add("2025-01-01T10:00:02Z", "tool.completed", call_id=first["id"])
+        self.add("2025-01-01T10:00:03Z", "action.requested", action="two")
+        self.add("2025-01-01T10:00:04Z", "tool.requested", action="tool:three")
+        self.add("2025-01-01T10:00:05Z", "custom.phase")
+        self.add("2025-01-01T10:05:00Z", "last")
+        ctx = self.context()
+        index = context_memory(ctx)["objective_memory"]["index"]
+        self.assertEqual([w["boundary"] for w in index], ["time", "calls", "custom.phase", "time"])
+        self.assertEqual(index[0]["event_count"], 4)
+        args = {"start": "2025-01-01T10:00:02Z", "end": END, "view": "index"}
+        clipped = ctx.use_tool("memory.query", args)["index"]
+        self.assertEqual(clipped[0]["calls"], {"two": 1})
+        self.assertEqual(clipped[1:], index[1:])
+        for invalid in ({"passive_max_calls": 0}, {"passive_recent_events": False},
+                        {"passive_phase_events": "node.started"}, {"passive_phase_events": [""]},
+                        {"react_index_fold": -1}):
+            with self.assertRaises(ValueError):
+                load_settings(overrides=invalid)
+
+    def test_recent_limit_and_second_level_directory(self):
+        self.engine.setting_overrides.update(react_index_fold=2)
+        for minute in (1, 2, 3, 4):
+            self.add(f"2025-01-01T10:0{minute}:00Z", "phase.started")
+        for second in range(1, 36):
+            self.add(f"2025-01-01T10:04:{second:02}Z", "sample", number=second)
+        ctx = self.context()
+        memory = context_memory(ctx)
+        self.assertEqual([e["details"]["number"] for e in memory["events"]], list(range(6, 36)))
+        group, second, recent = memory["objective_memory"]["index"]
+        self.assertEqual((group["level"], second["window_count"]), (2, 2))
+        self.assertEqual(recent["event_count"], 36)
+        self.assertEqual(memory["objective_memory"]["omitted_windows"], 0)
+        self.engine.setting_overrides.update(react_index_fold=0, passive_recent_events=3)
+        unfolded = context_memory(ctx)
+        self.assertEqual(len(unfolded["events"]), 3)
+        self.assertEqual(len(unfolded["objective_memory"]["index"]), 5)
+        self.engine.setting_overrides["react_index_fold"] = 2
+        args = {"start": group["start"], "end": group["end"], "view": "index"}
+        page = ctx.use_tool("memory.query", args)
+        self.assertEqual(page["index"], unfolded["objective_memory"]["index"][:2])
+
+    def test_identical_timestamps_have_exact_group_and_leaf_lookups(self):
+        self.engine.setting_overrides.update(passive_max_calls=1, react_index_fold=2)
+        for name in ("one", "two", "three"):
+            self.add(START, "tool.requested", action=name)
+        ctx = self.context()
+        group, newest = context_memory(ctx)["objective_memory"]["index"]
+        args = {k: group[k] for k in ("start", "end", "bounds")}
+        self.assertEqual(ctx.use_tool("memory.query", args)["total"], 3)
+        index = ctx.use_tool("memory.query", {**args, "view": "index"})["index"]
+        self.assertEqual([w["calls"] for w in index], [{"one": 1}, {"two": 1}])
+        leaf = {k: newest[k] for k in ("start", "end", "bounds")}
+        page = ctx.use_tool("memory.query", leaf)
+        self.assertEqual(page["total"], 1)
+        self.assertEqual(page["events"][0]["details"]["action"], "three")
+        self.assertEqual(ctx.use_tool("memory.query", {"start": START, "end": END})["total"], 4)
+        with self.assertRaises(ValueError):
+            ctx.use_tool("memory.query", {**args, "bounds": {"first": "x", "last": "y"}})
+
+    def test_long_approval_is_annotated_at_request_and_resumes_in_new_window(self):
+        self.add("2025-01-01T10:00:01Z", "approval.requested", id="a")
+        self.add("2025-01-01T10:02:31Z", "approval.resolved", request_id="a", approved=True)
+        self.add("2025-01-01T10:02:32Z", "approval.requested", id="b")
+        self.add("2025-01-01T10:42:32Z", "approval.resolved", request_id="b", approved=True)
+        self.add("2025-01-01T10:42:33Z", "action.requested", action="work")
+        original = self.task.to_dict()
+        memory = task_memory(self.task)
+        before, after = memory["objective_memory"]["index"]
+        self.assertEqual(before["event_count"], 4)
+        wait, = before["approval_waits"]
+        self.assertEqual((wait["request_id"], wait["minutes"]), ("b", 40))
+        self.assertEqual(wait["note"], "等待审批 40 分钟")
+        self.assertEqual(after["boundary"], "approval")
+        self.assertEqual(after["start"], "2025-01-01T10:42:32+00:00")
+        self.assertEqual(memory["events"][0]["type"], "approval.resolved")
+        self.assertEqual(self.task.to_dict(), original)
+        args = {"start": before["start"], "end": before["end"], "view": "index"}
+        self.assertEqual(self.context().use_tool("memory.query", args)["index"], [before])
+
+    def test_long_route_wait_splits_even_inside_one_utc_window(self):
+        self.add("2025-01-01T10:00:10Z", "routing.human_requested", id="route")
+        self.add("2025-01-01T10:03:10Z", "routing.human_resolved", id="route")
+        old, new = task_memory(self.task)["objective_memory"]["index"]
+        self.assertEqual(old["approval_waits"][0]["minutes"], 3)
+        self.assertEqual(old["end"], new["start"])
+
+    def test_failures_and_confirmed_effects_remain_visible_between_calls(self):
+        request = self.add("2025-01-01T10:00:01Z", "tool.requested", action="tool:fs.delete_file")
+        self.add("2025-01-01T10:00:02Z", "phase.started")
+        self.add("2025-01-01T10:00:03Z", "tool.failed", call_id=request["id"], error="denied")
+        self.add("2025-01-01T10:00:04Z", "tool.requested", action="tool:read")
+        self.add("2025-01-01T10:00:05Z", "file.accessed", operation="fs.delete_file", path="a")
+        self.add("2025-01-01T10:00:06Z", "browser.opened", url="https://example.org")
+        self.add("2025-01-01T10:00:07Z", "browser.downloaded", name="report.csv", bytes=30)
+        self.add("2025-01-01T10:00:08Z", "http.sent", method="GET", url="https://example.org")
+        self.add("2025-01-01T10:00:09Z", "http.sent", method="POST", url="https://example.org")
+        self.add("2025-01-01T10:00:10Z", "http.response", method="HEAD", status=403)
+        self.add("2025-01-01T10:00:11Z", "tool.requested", action="tool:finish")
+        window = task_memory(self.task)["objective_memory"]["index"][-1]
+        self.assertEqual(window["failures"][0]["action"], "tool:fs.delete_file")
+        self.assertEqual(window["failures"][1]["status"], 403)
+        delete, post, head = window["side_effects"]
+        self.assertEqual((delete["path"], post["method"], head["method"]), ("a", "POST", "HEAD"))
+        self.assertEqual(window["pages_opened"], 1)
+        self.assertEqual(window["downloads"][0]["name"], "report.csv")
+
+    def test_observed_downloads_record_metadata_only(self):
+        ctx = self.context()
+        browser = ObservedBrowser(lambda url: {
+            "url": url,
+            "status": 200,
+            "downloads": [{"name": "a.zip", "bytes": 80, "body": "unlogged"}, {}, None],
+        })
+        browser.open(ctx, "https://example.org/final")
+        index = context_memory(ctx)["objective_memory"]["index"]
+        self.assertEqual(sum(w["pages_opened"] for w in index), 1)
+        transfer, = [item for w in index for item in w["downloads"]]
+        self.assertEqual((transfer["name"], transfer["bytes"]), ("a.zip", 80))
+        self.assertNotIn("unlogged", json.dumps(self.task.events))
+
+    def test_builtin_writes_have_measured_line_deltas(self):
+        with tempfile.TemporaryDirectory() as folder:
+            self.engine = create_engine(folder)
+            ctx = self.context()
+            for text in ("one\n", "one\ntwo\nthree", "four"):
+                ctx.use_tool("fs.write_text", {"path": "a.py", "content": text, "overwrite": True})
+            Path(folder, "raw").write_bytes(b"\xff\xfe")
+            ctx.use_tool("fs.write_text", {"path": "raw", "content": "ok", "overwrite": True})
+            effects = [
+                e for w in context_memory(ctx)["objective_memory"]["index"]
+                for e in w["side_effects"]
+            ]
+            self.assertEqual([e.get("line_delta") for e in effects], [1, 2, -2, None])
+            index = context_memory(ctx)["objective_memory"]["index"]
+            self.assertEqual(sum(w["net_line_delta"] for w in index), 1)
+            self.assertEqual(sum(w["unmeasured_edits"] for w in index), 1)
+
+    def test_system_read_never_queues_a_model_call_or_allows_local_shadowing(self):
+        from workflow_core import LocalToolModule, ToolDefinition
+
+        self.engine.register_llm("agent", lambda *a: self.fail("No model needed for indexing"))
+        ctx = self.context()
+        initial = ctx.prompt_context["task_memory"]
+        self.assertEqual(initial["objective_memory"]["window_count"], 1)
+        ctx.use_tool("memory.query", {"start": START, "end": END, "view": "index"})
+        with self.assertRaises(ValueError):
+            ctx.use_tool("memory.query", {"start": START, "end": END, "other": "write"})
+        self.assertFalse(ctx.execution.memory_state.get("pending"))
+        self.assertEqual([e["type"] for e in self.task.events if e["type"].startswith("tool.")],
+                         ["tool.requested", "tool.executing", "tool.completed",
+                          "tool.requested", "tool.executing", "tool.failed"])
+        tools = LocalToolModule()
+        tools.register(ToolDefinition("memory.query", "low"), lambda *a: self.fail("shadowed"))
+        self.engine = WorkflowEngine(tools=tools)
+        with self.assertRaisesRegex(ValueError, "reserved"):
+            self.context().prompt_context
+        page = self.context().use_tool("memory.query", {"start": START, "end": END})
+        self.assertEqual(page["total"], 1)

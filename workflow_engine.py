@@ -28,15 +28,16 @@ from workflow_approvals import HumanCheckRequired, approval_server
 from workflow_conditions import evaluate_condition
 from workflow_definitions import EdgeDefinition, NodeDefinition, WorkflowDefinition
 from workflow_edge_checks import EdgeCheckContext, EntryCheck
+from workflow_essential_tools import ESSENTIAL_ACTIONS, ESSENTIAL_NAMES, EssentialTools
 from workflow_executions import Task, TaskExecution
 from workflow_graph_tools import GraphTools
-from workflow_history import HISTORY_TOOL, HistoryTools
+from workflow_history import HISTORY_TOOL
 from workflow_hooks import PostRunHook, PreRunHook, require_post_run_human_check
 from workflow_joins import TaskPool
 from workflow_knowledge import KnowledgeStore
 from workflow_knowledge_tools import TOOL_PREFIX as KNOWLEDGE_TOOL_PREFIX
 from workflow_knowledge_tools import KnowledgeTools
-from workflow_logging import audit_execution, query_memory, record_event, snapshot
+from workflow_logging import audit_execution, record_event, snapshot
 from workflow_memory import drain_checkpoints, write_checkpoint
 from workflow_nodes import NodeContext, NodeResult
 from workflow_prompts import (
@@ -49,7 +50,6 @@ from workflow_prompts import (
 from workflow_react import ObserveHandler, ReActHandler, ReasonHandler
 from workflow_replay import ActionReplay
 from workflow_routing import select_edges, traversal_count
-from workflow_schema import validate_schema
 from workflow_settings import load_settings
 from workflow_start_conditions import StartConditionCheck
 from workflow_timeline import QUERY_TOOL, journal_result
@@ -60,7 +60,7 @@ from workflow_types import JsonDict, NodeHandler
 from workflow_utils import get_value, set_value
 
 NODE_RESULT_STATUSES = ("completed", "waiting", "failed")
-RESERVED_TOOL_NAMES = ("graph.create", HISTORY_TOOL, QUERY_TOOL)
+RESERVED_TOOL_NAMES = ("graph.create", *ESSENTIAL_NAMES)
 
 # Kinds of host code a model-generated graph may reference only when the host
 # registered it with ``generated_graphs=True``.
@@ -127,10 +127,7 @@ class WorkflowEngine:
         }
         self.mcp_servers: dict[str, MCPToolModule] = {}
         self.graph_tools = GraphTools(self)
-        self.memory_query = ToolDefinition.load(
-            Path(__file__).with_name("tools") / "memory_query.json"
-        )
-        self.history_tools = HistoryTools()
+        self.essential_tools = EssentialTools()
         self.knowledge_tools = KnowledgeTools(self)
         self.knowledge: KnowledgeStore | None = None
         self.knowledge_writer: Callable | None = None
@@ -428,10 +425,8 @@ class WorkflowEngine:
                 or tool.name in RESERVED_TOOL_NAMES
             ):
                 raise ValueError(
-                    "Local tools cannot use reserved MCP, graph, memory or knowledge names."
+                    "Local tools cannot use reserved MCP, graph, system or knowledge names."
                 )
-        if len(context.task.events) > 1:  # beyond the initial task.created record
-            catalog.append(self.memory_query)
         depth = context.task.metadata.get("_graph_depth", 0)
         if context.node.allow_create_graph and depth < settings["graph_max_depth"]:
             catalog.append(self.graph_tools.get_tool("graph.create"))
@@ -466,6 +461,9 @@ class WorkflowEngine:
         if knowledge is not None:
             prompt["knowledge"] = knowledge
         catalog, available = self._tool_catalog(context, settings)
+        prompt["essential_tools"] = tool_prompt_descriptions(
+            [self.essential_tools.get_tool(QUERY_TOOL)], None
+        )
         prompt["tool_catalog_available"] = available
         prompt["available_tools"] = tool_prompt_descriptions(
             catalog, allowance, argument_check_required=self.allowance_check is not None
@@ -475,10 +473,9 @@ class WorkflowEngine:
         if history is not None:
             prompt.update(view)
         if "history_index" in view and not getattr(context, "react_final_round", False):
-            prompt["available_tools"].extend(
-                tool_prompt_descriptions([self.history_tools.get_tool(HISTORY_TOOL)], None)
+            prompt["essential_tools"].extend(
+                tool_prompt_descriptions([self.essential_tools.get_tool(HISTORY_TOOL)], None)
             )
-            prompt["tool_catalog_available"] = True
         return prompt
 
     # ------------------------------------------------------------------
@@ -488,6 +485,8 @@ class WorkflowEngine:
     def perform_action(self, context: NodeContext, action: str, arguments: JsonDict) -> Any:
         """Check, run and journal one action or tool call for a node."""
         kind = "tool" if isinstance(action, str) and action.startswith("tool:") else "action"
+        # A system read remains auditable but does not queue a model-written tool note.
+        checkpoint = kind == "tool" and action not in ESSENTIAL_ACTIONS
         task, execution = context.task, context.execution
         replay = context.replay
         if replay is not None and replay.active:
@@ -530,7 +529,7 @@ class WorkflowEngine:
                 {"call_id": call_id, "request_id": exc.request_id},
                 execution,
             )
-            if kind == "tool":
+            if checkpoint:
                 write_checkpoint(context, None, "tool_waiting", {"call_id": call_id}, key=call_id)
             raise
         except Exception as exc:
@@ -540,7 +539,7 @@ class WorkflowEngine:
                 {"call_id": call_id, "error_type": type(exc).__name__, "error": str(exc)},
                 execution,
             )
-            if kind == "tool":
+            if checkpoint:
                 write_checkpoint(
                     context,
                     None,
@@ -561,7 +560,7 @@ class WorkflowEngine:
         )
         if replay is not None:
             replay.record(action, snapshot(arguments), result)
-        if kind == "tool":
+        if checkpoint:
             # Only queued here. ReAct commits the observation before the model writer
             # runs, so a writer failure never replays a successful tool.
             write_checkpoint(context, None, "tool", {"call_id": call_id}, key=call_id)
@@ -571,11 +570,9 @@ class WorkflowEngine:
         """Return (definition, backend, MCP server ID) for a ``tool:`` action."""
         name = action[len("tool:") :]
         module, server = self.tools, None
-        if name == QUERY_TOOL:
-            return self.memory_query, None, None
-        if name == HISTORY_TOOL:
-            module = self.history_tools
-        elif name in RESERVED_TOOL_NAMES:
+        if name in ESSENTIAL_NAMES:
+            return self.essential_tools.get_tool(name), self.essential_tools, None
+        if name == "graph.create":
             module = self.graph_tools
         elif name.startswith(KNOWLEDGE_TOOL_PREFIX):
             module = self.knowledge_tools
@@ -633,8 +630,7 @@ class WorkflowEngine:
         tool, module, server = (
             self._resolve_tool(context, action) if is_tool else (None, None, None)
         )
-        if not (tool is not None and tool.name == HISTORY_TOOL):
-            # history.read only shows a node its own earlier steps: no allowance needed.
+        if module is not self.essential_tools:
             self._check_permissions(context, action, tool, arguments)
 
         if tool is None:
@@ -660,9 +656,8 @@ class WorkflowEngine:
             {"call_id": call_id, "action": action, "tool": tool.to_dict(), "arguments": arguments},
             context.execution,
         )
-        if tool is self.memory_query:
-            validate_schema(arguments, tool.input_schema, path="arguments")
-            return query_memory(context.task, arguments, context.settings, call_id)
+        if module is self.essential_tools:
+            return module.execute(context, tool, arguments, call_id)
         result = module.execute(context, tool, arguments)
         json.dumps(result, allow_nan=False)
         return result

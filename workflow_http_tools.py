@@ -30,6 +30,7 @@ import re
 import socket
 import ssl
 import zlib
+from email.message import Message
 from html.parser import HTMLParser
 from urllib.parse import urlencode, urlsplit, urlunsplit
 
@@ -314,6 +315,8 @@ class HTTPPolicy:
                 body=body.encode("utf-8") if body else None,
                 headers=headers,
             )
+            # A sent non-GET may have consequences even if reading the response later fails.
+            sent_id = context.record_activity("http.sent", {"method": args["method"], "url": url})
             response = connection.getresponse()
             data = response.read(max_bytes + 1)
             response_headers = response.getheaders()
@@ -335,17 +338,29 @@ class HTTPPolicy:
                 "truncated": truncated,
                 "body": body,
             }
-            if args.get("format") == "text" and (
-                "html" in content_type.lower()
-                or body.lstrip()[:15].lower().startswith(("<!doctype", "<html"))
-            ):
+            html = "html" in content_type.lower() or body.lstrip()[:15].lower().startswith(
+                ("<!doctype", "<html")
+            )
+            if args.get("format") == "text" and html:
                 result["title"], result["body"] = html_to_text(body)
             sample = body[:4000].lower()
             if response.status in {401, 403, 429, 503} or any(m in sample for m in BLOCK_MARKERS):
                 result["note"] = BLOCK_NOTE
+            # A received attachment is evidence of a transfer, not a local file write.
+            attachment = {}
+            if args["method"] != "HEAD" and 200 <= response.status < 300:
+                disposition = Message()
+                disposition["Content-Disposition"] = header.get("content-disposition", "")
+                if disposition.get_content_disposition() == "attachment":
+                    attachment = {"attachment": True, "name": disposition.get_filename()}
             context.record_activity(
                 "http.response",
                 {
+                    "sent_id": sent_id,
+                    "method": args["method"],
+                    "page": html and not attachment and args["method"] != "HEAD",
+                    "content_type": content_type,
+                    **attachment,
                     "url": url,
                     "status": response.status,
                     "bytes": len(data),
